@@ -40,7 +40,7 @@
 //!         clear_background(WHITE);
 //!         // Now we can draw our character
 //!         draw_texture_ex(
-//!             image,
+//!             &image,
 //!             10.,
 //!             10.,
 //!             WHITE,
@@ -121,13 +121,19 @@ impl AnimatedSprite {
     }
 
     /// Currently chosen animation
-    pub fn current_animation(&self) -> usize {
+    pub const fn current_animation(&self) -> usize {
         self.current_animation
     }
 
     /// Set specific frame for animation
     pub fn set_frame(&mut self, frame: u32) {
         self.frame = frame;
+    }
+
+    /// Returns whether the last frame is being displayed
+    pub fn is_last_frame(&self) -> bool {
+        let animation = &self.animations[self.current_animation];
+        self.frame == animation.frames - 1
     }
 
     /// Update current frame

@@ -72,6 +72,10 @@ pub fn disable() {
     get_profiler().enable_request = Some(false);
 }
 
+pub fn is_enabled() -> bool {
+    get_profiler().enabled
+}
+
 pub fn begin_zone(name: &str) {
     if get_profiler().enabled {
         get_profiler().begin_zone(name);
@@ -145,7 +149,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn new() -> Frame {
+    const fn new() -> Frame {
         Frame {
             full_frame_time: 0.0,
             zones: vec![],
@@ -230,7 +234,7 @@ impl Profiler {
             .active_query
             .take()
             .expect("End query without begin query");
-        let mut query = self.queries.get_mut(&name).unwrap();
+        let query = self.queries.get_mut(&name).unwrap();
         if query.in_progress {
             query.force_resume = false;
             query.in_progress = false;
@@ -299,7 +303,7 @@ pub struct LogTimeGuard<'a> {
 }
 
 impl<'a> LogTimeGuard<'a> {
-    pub fn new(name: &'a str) -> LogTimeGuard {
+    pub fn new(name: &'a str) -> LogTimeGuard<'a> {
         LogTimeGuard {
             name,
             start_time: get_time(),
@@ -313,7 +317,7 @@ impl<'a> Drop for LogTimeGuard<'a> {
             "Time query: {}, {:.1}s",
             self.name,
             get_time() - self.start_time
-        ))
+        ));
     }
 }
 
@@ -345,7 +349,7 @@ pub fn capture_frame() {
 #[derive(Clone, Debug)]
 pub struct DrawCallTelemetry {
     pub indices_count: usize,
-    pub texture: miniquad::Texture,
+    pub texture: miniquad::TextureId,
 }
 
 pub(crate) fn track_drawcall(
@@ -353,16 +357,13 @@ pub(crate) fn track_drawcall(
     bindings: &miniquad::Bindings,
     indices_count: usize,
 ) {
-    let texture = miniquad::Texture::new_render_texture(
-        get_quad_context(),
-        miniquad::TextureParams {
-            width: 128,
-            height: 128,
-            ..Default::default()
-        },
-    );
+    let texture = get_quad_context().new_render_texture(miniquad::TextureParams {
+        width: 128,
+        height: 128,
+        ..Default::default()
+    });
 
-    let pass = Some(miniquad::RenderPass::new(get_quad_context(), texture, None));
+    let pass = Some(get_quad_context().new_render_pass(texture, None));
     get_quad_context().begin_pass(pass, miniquad::PassAction::clear_color(0.4, 0.8, 0.4, 1.));
     get_quad_context().apply_pipeline(pipeline);
     get_quad_context().apply_bindings(bindings);
@@ -373,4 +374,8 @@ pub(crate) fn track_drawcall(
         indices_count,
         texture,
     });
+}
+
+pub fn textures_count() -> usize {
+    get_context().textures.len()
 }

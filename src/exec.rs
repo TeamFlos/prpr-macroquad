@@ -3,6 +3,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
+use crate::Error;
+
 // Returns Pending as long as its inner bool is false.
 #[derive(Default)]
 pub struct FrameFuture {
@@ -25,14 +27,12 @@ impl Future for FrameFuture {
     }
 }
 
-type FileResult<T> = Result<T, crate::file::FileError>;
-
 pub struct FileLoadingFuture {
-    pub contents: Arc<Mutex<Option<FileResult<Vec<u8>>>>>,
+    pub contents: Arc<Mutex<Option<Result<Vec<u8>, Error>>>>,
 }
 
 impl Future for FileLoadingFuture {
-    type Output = FileResult<Vec<u8>>;
+    type Output = Result<Vec<u8>, Error>;
 
     fn poll(self: Pin<&mut Self>, _context: &mut Context) -> Poll<Self::Output> {
         let mut contents = self.contents.lock().unwrap();
@@ -48,14 +48,14 @@ fn waker() -> Waker {
     unsafe fn clone(data: *const ()) -> RawWaker {
         RawWaker::new(data, &VTABLE)
     }
-    unsafe fn wake(_data: *const ()) {
-        panic!(
-            "macroquad does not support waking futures, please use coroutines, \
-            otherwise your pending future will block until the next frame"
-        )
+    unsafe fn wake(_data: *const ()) { // Hide this warning
+        // panic!(
+        //     "macroquad does not support waking futures, please use coroutines, \
+        //     otherwise your pending future will block until the next frame"
+        // )
     }
     unsafe fn wake_by_ref(data: *const ()) {
-        wake(data)
+        wake(data);
     }
     unsafe fn drop(_data: *const ()) {
         // Nothing to do

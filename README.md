@@ -1,13 +1,11 @@
 # macroquad
 
-[![Github Actions](https://github.com/not-fl3/macroquad/workflows/Cross-compile/badge.svg)](https://github.com/not-fl3/macroquad/actions?query=workflow%3A)
-[![Docs](https://docs.rs/macroquad/badge.svg?version=0.3.0-alpha)](https://docs.rs/macroquad/0.3.0-alpha/macroquad/index.html)
+[![Github Actions](https://github.com/not-fl3/macroquad/workflows/CI/badge.svg)](https://github.com/not-fl3/macroquad/actions?query=workflow%3A)
+[![Docs](https://docs.rs/macroquad/badge.svg?version=0.4.5)](https://docs.rs/macroquad/0.4.5/macroquad/index.html)
 [![Crates.io version](https://img.shields.io/crates/v/macroquad.svg)](https://crates.io/crates/macroquad)
 [![Discord chat](https://img.shields.io/discord/710177966440579103.svg?label=discord%20chat)](https://discord.gg/WfEp6ut)
 
 `macroquad` is a simple and easy to use game library for Rust programming language, heavily inspired by [raylib](https://github.com/raysan5/raylib).
-
-`macroquad` attempts to avoid any Rust-specific programming concepts like lifetimes/borrowing, making it very friendly for Rust beginners. See the [docs](https://docs.rs/macroquad/0.3.0-alpha/macroquad/index.html).
 
 ## Features
 
@@ -15,7 +13,7 @@
 * Efficient 2D rendering with automatic geometry batching.
 * Minimal amount of dependencies: build after `cargo clean` takes only 16s on x230(~6 years old laptop).
 * Immediate mode UI library included.
-* Single command deploy for both WASM and Android [build instructions](https://github.com/not-fl3/miniquad/#building-examples).
+* Single command deploy for both WASM and Android.
 
 ## Supported Platforms
 
@@ -30,7 +28,7 @@
 
 Macroquad is a normal rust dependency, therefore an empty macroquad project may be created with:
 
-```bash
+```sh
 # Create empty cargo project
 cargo init --bin
 ```
@@ -39,7 +37,7 @@ Add macroquad as a dependency to Cargo.toml:
 ```toml
 
 [dependencies]
-macroquad = "0.3"
+macroquad = "0.4"
 ```
 
 Put some macroquad code in `src/main.rs`:
@@ -62,8 +60,8 @@ async fn main() {
 }
 ```
 
-And to run it natively: 
-```bash
+And to run it natively:
+```sh
 cargo run
 ```
 
@@ -71,7 +69,7 @@ For more examples take a look at [Macroquad examples folder](https://github.com/
 
 ### Linux
 
-```bash
+```sh
 # ubuntu system dependencies
 apt install pkg-config libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev
 
@@ -79,12 +77,12 @@ apt install pkg-config libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev
 dnf install libX11-devel libXi-devel mesa-libGL-devel alsa-lib-devel
 
 # arch linux system dependencies
- pacman -S pkg-config libx11 libxi mesa-libgl alsa-lib
+pacman -S pkg-config libx11 libxi mesa-libgl alsa-lib
 ```
 
 ### Windows
 
-On windows both MSVC and GNU target are supported, no additional dependencies required. 
+On windows both MSVC and GNU target are supported, no additional dependencies required.
 
 Also cross-compilation to windows from linux is supported:
 
@@ -101,7 +99,7 @@ rustup target add wasm32-unknown-unknown
 cargo build --target wasm32-unknown-unknown
 ```
 
-This will produce .wasm file in `target/debug/wasm32-unknown-unknown/CRATENAME.wasm` or in `target/release/wasm32-unknown-unknown/CRATENAME.wasm` if built with `--release`. 
+This will produce .wasm file in `target/wasm32-unknown-unknown/debug/CRATENAME.wasm` or in `target/wasm32-unknown-unknown/release/CRATENAME.wasm` if built with `--release`.
 
 And then use the following .html to load it:
 
@@ -151,10 +149,10 @@ basic-http-server .
 
 To run on the simulator:
 
-```
+```sh
 mkdir MyGame.app
 cargo build --target x86_64-apple-ios --release
-cp target/release/mygame MyGame.app
+cp target/x86_64-apple-ios/release/mygame MyGame.app
 # only if the game have any assets
 cp -r assets MyGame.app
 cat > MyGame.app/Info.plist << EOF
@@ -202,7 +200,7 @@ Rust's `async/await` is used to solve just one problem - cross platform main loo
 
 
 The problem: on WASM and android it's not really easy to organize the main loop like this:
-```
+```rust
 fn main() {
     // do some initialization
 
@@ -235,8 +233,4 @@ async/await support in macroquad comes without any external dependencies - no ru
 
 Macroquad is supported by:
 
-<p>
-  <a href="https://embark-studios.com">
-    <img src="https://www.embark.dev/img/logo_black.png" width="201px">
-  </a>
-</p>
+[SourceGear](https://www.sourcegear.com/)

@@ -2,11 +2,13 @@
 
 use miniquad::*;
 
-pub use miniquad::{FilterMode, ShaderError};
+pub use miniquad::{FilterMode, TextureId as MiniquadTexture, UniformDesc};
 
-use crate::{color::Color, logging::warn, telemetry, texture::Texture2D};
+use crate::{color::Color, logging::warn, telemetry, texture::Texture2D, tobytes::ToBytes, Error};
 
 use std::collections::BTreeMap;
+
+pub(crate) use crate::models::Vertex;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DrawMode {
@@ -18,15 +20,14 @@ pub enum DrawMode {
 pub struct GlPipeline(usize);
 
 struct DrawCall {
-    vertices: Vec<Vertex>,
-    indices: Vec<u16>,
-
     vertices_count: usize,
     indices_count: usize,
+    vertices_start: usize,
+    indices_start: usize,
 
     clip: Option<(i32, i32, i32, i32)>,
     viewport: Option<(i32, i32, i32, i32)>,
-    texture: Texture,
+    texture: Option<miniquad::TextureId>,
 
     model: glam::Mat4,
 
@@ -37,77 +38,18 @@ struct DrawCall {
     capture: bool,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Vertex {
-    pos: [f32; 3],
-    uv: [f32; 2],
-    color: [u8; 4],
-}
-
-pub type VertexInterop = ([f32; 3], [f32; 2], [f32; 4]);
-
-impl Into<VertexInterop> for Vertex {
-    fn into(self) -> VertexInterop {
-        (
-            self.pos,
-            self.uv,
-            [
-                self.color[0] as f32 / 255.0,
-                self.color[1] as f32 / 255.0,
-                self.color[2] as f32 / 255.0,
-                self.color[3] as f32 / 255.0,
-            ],
-        )
-    }
-}
-impl Into<Vertex> for VertexInterop {
-    fn into(self) -> Vertex {
-        Vertex {
-            pos: self.0,
-            uv: self.1,
-            color: [
-                ((self.2)[0] * 255.) as u8,
-                ((self.2)[1] * 255.) as u8,
-                ((self.2)[2] * 255.) as u8,
-                ((self.2)[3] * 255.) as u8,
-            ],
-        }
-    }
-}
-
-impl Vertex {
-    pub fn new(x: f32, y: f32, z: f32, u: f32, v: f32, color: Color) -> Vertex {
-        Vertex {
-            pos: [x, y, z],
-            uv: [u, v],
-            color: [
-                (color.r * 255.) as u8,
-                (color.g * 255.) as u8,
-                (color.b * 255.) as u8,
-                (color.a * 255.) as u8,
-            ],
-        }
-    }
-}
-
 impl DrawCall {
-    fn new(
-        texture: Texture,
+    const fn new(
+        texture: Option<miniquad::TextureId>,
         model: glam::Mat4,
         draw_mode: DrawMode,
         pipeline: GlPipeline,
         uniforms: Option<Vec<u8>>,
         render_pass: Option<RenderPass>,
-        max_vertices: usize,
-        max_indices: usize,
     ) -> DrawCall {
         DrawCall {
-            vertices: vec![
-                Vertex::new(0., 0., 0., 0., 0., Color::new(0.0, 0.0, 0.0, 0.0));
-                max_vertices
-            ],
-            indices: vec![0; max_indices],
+            vertices_start: 0,
+            indices_start: 0,
             vertices_count: 0,
             indices_count: 0,
             viewport: None,
@@ -121,14 +63,6 @@ impl DrawCall {
             capture: false,
         }
     }
-
-    fn vertices(&self) -> &[Vertex] {
-        &self.vertices[0..self.vertices_count]
-    }
-
-    fn indices(&self) -> &[u16] {
-        &self.indices[0..self.indices_count]
-    }
 }
 
 struct MagicSnapshotter {
@@ -136,7 +70,7 @@ struct MagicSnapshotter {
     bindings: Bindings,
     pass: Option<RenderPass>,
 
-    screen_texture: Option<Texture2D>,
+    screen_texture: Option<miniquad::TextureId>,
 }
 
 mod snapshotter_shader {
@@ -162,30 +96,62 @@ mod snapshotter_shader {
         gl_FragColor = texture2D(Texture, uv);
     }"#;
 
+    pub const METAL: &str = r#"#include <metal_stdlib>
+    using namespace metal;
+
+    struct Vertex
+    {
+        float2 position    [[attribute(0)]];
+        float2 texcoord    [[attribute(1)]];
+    };
+
+    struct RasterizerData
+    {
+        float4 position [[position]];
+        float2 uv [[user(locn1)]];
+    };
+
+    vertex RasterizerData vertexShader(Vertex v [[stage_in]])
+    {
+        RasterizerData out;
+
+        out.position = float4(v.position, 0, 1);
+        out.uv = v.texcoord;
+
+        return out;
+    }
+
+    fragment float4 fragmentShader(RasterizerData in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler texSmplr [[sampler(0)]])
+    {
+        return tex.sample(texSmplr, in.uv);
+    }"#;
+
     pub fn meta() -> ShaderMeta {
         ShaderMeta {
             images: vec!["Texture".to_string()],
             uniforms: UniformBlockLayout { uniforms: vec![] },
         }
     }
-
-    #[repr(C)]
-    #[derive(Debug)]
-    pub struct Uniforms {}
 }
 
 impl MagicSnapshotter {
-    fn new(ctx: &mut Context) -> MagicSnapshotter {
-        let shader = Shader::new(
-            ctx,
-            snapshotter_shader::VERTEX,
-            snapshotter_shader::FRAGMENT,
-            snapshotter_shader::meta(),
-        )
-        .unwrap_or_else(|e| panic!("Failed to load shader: {}", e));
+    fn new(ctx: &mut dyn RenderingBackend) -> MagicSnapshotter {
+        let shader = ctx
+            .new_shader(
+                match ctx.info().backend {
+                    Backend::OpenGl => ShaderSource::Glsl {
+                        vertex: snapshotter_shader::VERTEX,
+                        fragment: snapshotter_shader::FRAGMENT,
+                    },
+                    Backend::Metal => ShaderSource::Msl {
+                        program: snapshotter_shader::METAL,
+                    },
+                },
+                snapshotter_shader::meta(),
+            )
+            .unwrap_or_else(|e| panic!("Failed to load shader: {e}"));
 
-        let pipeline = Pipeline::with_params(
-            ctx,
+        let pipeline = ctx.new_pipeline(
             &[BufferLayout::default()],
             &[
                 VertexAttribute::new("position", VertexFormat::Float2),
@@ -202,15 +168,23 @@ impl MagicSnapshotter {
              1.0,  1.0, 1., 1. ,
             -1.0,  1.0, 0., 1. ,
         ];
-        let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, &vertices);
+        let vertex_buffer = ctx.new_buffer(
+            BufferType::VertexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&vertices),
+        );
 
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
-        let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, &indices);
+        let index_buffer = ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&indices),
+        );
 
         let bindings = Bindings {
             vertex_buffers: vec![vertex_buffer],
             index_buffer,
-            images: vec![Texture::empty()],
+            images: vec![ctx.new_texture_from_rgba8(1, 1, &[0, 0, 0, 0])],
         };
 
         MagicSnapshotter {
@@ -221,22 +195,25 @@ impl MagicSnapshotter {
         }
     }
 
-    fn snapshot(&mut self, ctx: &mut Context, camera_render_pass: Option<RenderPass>) {
+    fn snapshot(&mut self, ctx: &mut dyn RenderingBackend, camera_render_pass: Option<RenderPass>) {
         if let Some(camera_render_pass) = camera_render_pass {
-            let texture = camera_render_pass.texture(ctx);
+            let texture = ctx.render_pass_texture(camera_render_pass);
             if self.pass.is_none() {
-                let color_img = Texture::new_render_texture(
-                    ctx,
-                    TextureParams {
-                        width: texture.width,
-                        height: texture.height,
-                        format: texture.format,
-                        ..Default::default()
-                    },
-                );
+                let miniquad::TextureParams {
+                    width,
+                    height,
+                    format,
+                    ..
+                } = ctx.texture_params(texture);
+                let color_img = ctx.new_render_texture(TextureParams {
+                    width,
+                    height,
+                    format,
+                    ..Default::default()
+                });
 
-                self.pass = Some(RenderPass::new(ctx, color_img, None));
-                self.screen_texture = Some(Texture2D::from_miniquad_texture(color_img));
+                self.pass = Some(ctx.new_render_pass(color_img, None));
+                self.screen_texture = Some(color_img);
             }
 
             if self.bindings.images.len() == 0 {
@@ -245,7 +222,7 @@ impl MagicSnapshotter {
                 self.bindings.images[0] = texture;
             }
             ctx.begin_pass(
-                self.pass.unwrap(),
+                Some(self.pass.unwrap()),
                 PassAction::clear_color(1.0, 0.0, 1.0, 1.),
             );
             ctx.apply_pipeline(&self.pipeline);
@@ -253,36 +230,31 @@ impl MagicSnapshotter {
             ctx.draw(0, 6, 1);
             ctx.end_render_pass();
         } else {
-            let (screen_width, screen_height) = ctx.screen_size();
+            let (screen_width, screen_height) = miniquad::window::screen_size();
             if self.screen_texture.is_none()
                 || self
                     .screen_texture
                     .map(|t| {
-                        t.texture.width != screen_width as _
-                            || t.texture.height != screen_height as _
+                        let (w, h) = ctx.texture_size(t);
+                        w != screen_width as _ || h != screen_height as _
                     })
                     .unwrap_or(false)
             {
-                self.screen_texture = Some(Texture2D::from_miniquad_texture(
-                    Texture::new_render_texture(
-                        ctx,
-                        TextureParams {
-                            width: screen_width as _,
-                            height: screen_height as _,
-                            ..Default::default()
-                        },
-                    ),
-                ))
+                self.screen_texture = Some(ctx.new_render_texture(TextureParams {
+                    width: screen_width as _,
+                    height: screen_height as _,
+                    ..Default::default()
+                }));
             }
 
             let texture = self.screen_texture.unwrap();
-            texture.grab_screen();
+            Texture2D::unmanaged(texture).grab_screen();
         }
     }
 }
 
 struct GlState {
-    texture: Texture,
+    texture: Option<miniquad::TextureId>,
     draw_mode: DrawMode,
     clip: Option<(i32, i32, i32, i32)>,
     viewport: Option<(i32, i32, i32, i32)>,
@@ -303,11 +275,12 @@ impl GlState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Uniform {
     name: String,
     uniform_type: UniformType,
     byte_offset: usize,
+    byte_size: usize,
 }
 
 #[derive(Clone)]
@@ -317,7 +290,7 @@ struct PipelineExt {
     uniforms: Vec<Uniform>,
     uniforms_data: Vec<u8>,
     textures: Vec<String>,
-    textures_data: BTreeMap<String, Texture>,
+    textures_data: BTreeMap<String, MiniquadTexture>,
 }
 
 impl PipelineExt {
@@ -336,13 +309,17 @@ impl PipelineExt {
         let uniform_byte_size = uniform_format.size();
         let uniform_byte_offset = uniform_meta.byte_offset;
 
-        if std::mem::size_of::<T>() != uniform_byte_size {
+        if size_of::<T>() != uniform_byte_size {
             warn!(
                 "Trying to set uniform {} sized {} bytes value of {} bytes",
                 name,
                 uniform_byte_size,
-                std::mem::size_of::<T>()
+                size_of::<T>()
             );
+            return;
+        }
+        if uniform_byte_size != uniform_meta.byte_size {
+            warn!("set_uniform do not support uniform arrays");
             return;
         }
         macro_rules! transmute_uniform {
@@ -362,6 +339,35 @@ impl PipelineExt {
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 16);
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 64);
     }
+
+    fn set_uniform_array<T: ToBytes>(&mut self, name: &str, uniform: &[T]) {
+        let uniform_meta = self.uniforms.iter().find(
+            |Uniform {
+                 name: uniform_name, ..
+             }| uniform_name == name,
+        );
+        if uniform_meta.is_none() {
+            warn!("Trying to set non-existing uniform: {}", name);
+            return;
+        }
+        let uniform_meta = uniform_meta.unwrap();
+        let uniform_byte_size = uniform_meta.byte_size;
+        let uniform_byte_offset = uniform_meta.byte_offset;
+
+        let data = uniform.to_bytes();
+        if data.len() != uniform_byte_size {
+            warn!(
+                "Trying to set uniform {} sized {} bytes value of {} bytes",
+                name,
+                uniform_byte_size,
+                size_of::<T>()
+            );
+            return;
+        }
+        for i in 0..uniform_byte_size {
+            self.uniforms_data[uniform_byte_offset + i] = data[i];
+        }
+    }
 }
 
 struct PipelinesStorage {
@@ -375,9 +381,21 @@ impl PipelinesStorage {
     const TRIANGLES_DEPTH_PIPELINE: GlPipeline = GlPipeline(2);
     const LINES_DEPTH_PIPELINE: GlPipeline = GlPipeline(3);
 
-    fn new(ctx: &mut miniquad::Context) -> PipelinesStorage {
-        let shader = Shader::new(ctx, shader::VERTEX, shader::FRAGMENT, shader::meta())
-            .unwrap_or_else(|e| panic!("Failed to load shader: {}", e));
+    fn new(ctx: &mut dyn RenderingBackend) -> PipelinesStorage {
+        let shader = ctx
+            .new_shader(
+                match ctx.info().backend {
+                    Backend::OpenGl => ShaderSource::Glsl {
+                        vertex: shader::VERTEX,
+                        fragment: shader::FRAGMENT,
+                    },
+                    Backend::Metal => ShaderSource::Msl {
+                        program: shader::METAL,
+                    },
+                },
+                shader::meta(),
+            )
+            .unwrap_or_else(|e| panic!("Failed to load shader: {e}"));
 
         let params = PipelineParams {
             color_blend: Some(BlendState::new(
@@ -389,7 +407,7 @@ impl PipelinesStorage {
         };
 
         let mut storage = PipelinesStorage {
-            pipelines: Vec::new(),
+            pipelines: Default::default(),
             first_hole: 0,
         };
 
@@ -454,30 +472,26 @@ impl PipelinesStorage {
 
     fn make_pipeline(
         &mut self,
-        ctx: &mut Context,
-        shader: Shader,
+        ctx: &mut dyn RenderingBackend,
+        shader: ShaderId,
         params: PipelineParams,
         wants_screen_texture: bool,
-        mut uniforms: Vec<(String, UniformType)>,
+        mut uniforms: Vec<UniformDesc>,
         textures: Vec<String>,
     ) -> GlPipeline {
-        let pipeline = Pipeline::with_params(
-            ctx,
+        let pipeline = ctx.new_pipeline(
             &[BufferLayout::default()],
             &[
                 VertexAttribute::new("position", VertexFormat::Float3),
                 VertexAttribute::new("texcoord", VertexFormat::Float2),
                 VertexAttribute::new("color0", VertexFormat::Byte4),
+                VertexAttribute::new("normal", VertexFormat::Float4),
             ],
             shader,
             params,
         );
 
-        while self
-            .pipelines
-            .get(self.first_hole)
-            .map_or(false, |it| it.is_some())
-        {
+        while self.pipelines.get(self.first_hole).map_or(false, |it| it.is_some()) {
             self.first_hole += 1;
         }
         if self.first_hole == self.pipelines.len() {
@@ -488,19 +502,20 @@ impl PipelinesStorage {
         let mut max_offset = 0;
 
         for (name, kind) in shader::uniforms().into_iter().rev() {
-            uniforms.insert(0, (name.to_owned(), kind));
+            uniforms.insert(0, UniformDesc::new(name, kind));
         }
 
         let uniforms = uniforms
             .iter()
             .scan(0, |offset, uniform| {
-                let uniform_byte_size = uniform.1.size();
+                let byte_size = uniform.uniform_type.size() * uniform.array_count;
                 let uniform = Uniform {
-                    name: uniform.0.clone(),
-                    uniform_type: uniform.1,
+                    name: uniform.name.clone(),
+                    uniform_type: uniform.uniform_type,
+                    byte_size,
                     byte_offset: *offset,
                 };
-                *offset += uniform_byte_size;
+                *offset += byte_size;
                 max_offset = *offset;
 
                 Some(uniform)
@@ -519,7 +534,7 @@ impl PipelinesStorage {
         GlPipeline(id)
     }
 
-    fn get(&self, draw_mode: DrawMode, depth_enabled: bool) -> GlPipeline {
+    const fn get(&self, draw_mode: DrawMode, depth_enabled: bool) -> GlPipeline {
         match (draw_mode, depth_enabled) {
             (DrawMode::Triangles, false) => Self::TRIANGLES_PIPELINE,
             (DrawMode::Triangles, true) => Self::TRIANGLES_DEPTH_PIPELINE,
@@ -547,21 +562,28 @@ pub struct QuadGl {
     state: GlState,
     start_time: f64,
 
-    white_texture: Texture,
+    pub(crate) white_texture: miniquad::TextureId,
     max_vertices: usize,
     max_indices: usize,
+
+    batch_vertex_buffer: Vec<Vertex>,
+    batch_index_buffer: Vec<u16>,
 }
 
 impl QuadGl {
-    pub fn new(ctx: &mut miniquad::Context) -> QuadGl {
-        let white_texture = Texture::from_rgba8(ctx, 1, 1, &[255, 255, 255, 255]);
+    pub fn new(
+        ctx: &mut dyn miniquad::RenderingBackend,
+        max_vertices: usize,
+        max_indices: usize,
+    ) -> QuadGl {
+        let white_texture = ctx.new_texture_from_rgba8(1, 1, &[255, 255, 255, 255]);
 
         QuadGl {
             pipelines: PipelinesStorage::new(ctx),
             state: GlState {
                 clip: None,
                 viewport: None,
-                texture: white_texture,
+                texture: None,
                 model_stack: vec![glam::Mat4::IDENTITY],
                 draw_mode: DrawMode::Triangles,
                 pipeline: None,
@@ -577,27 +599,25 @@ impl QuadGl {
             start_time: miniquad::date::now(),
 
             white_texture,
-            max_vertices: 10000,
-            max_indices: 5000,
+            batch_vertex_buffer: Vec::with_capacity(max_vertices),
+            batch_index_buffer: Vec::with_capacity(max_indices),
+            max_vertices,
+            max_indices,
         }
     }
 
     pub fn make_pipeline(
         &mut self,
-        ctx: &mut Context,
-        vertex_shader: &str,
-        fragment_shader: &str,
+        ctx: &mut dyn miniquad::RenderingBackend,
+        shader: miniquad::ShaderSource,
         params: PipelineParams,
-        uniforms: Vec<(String, UniformType)>,
+        uniforms: Vec<UniformDesc>,
         textures: Vec<String>,
-    ) -> Result<GlPipeline, ShaderError> {
+    ) -> Result<GlPipeline, Error> {
         let mut shader_meta: ShaderMeta = shader::meta();
 
         for uniform in &uniforms {
-            shader_meta
-                .uniforms
-                .uniforms
-                .push(UniformDesc::new(&uniform.0, uniform.1));
+            shader_meta.uniforms.uniforms.push(uniform.clone());
         }
 
         for texture in &textures {
@@ -614,9 +634,12 @@ impl QuadGl {
             shader_meta.images.push(texture.clone());
         }
 
-        let shader = Shader::new(ctx, vertex_shader, fragment_shader, shader_meta)?;
-        let wants_screen_texture = fragment_shader.find("_ScreenTexture").is_some();
-
+        let source = match shader {
+            ShaderSource::Glsl { fragment, .. } => fragment,
+            ShaderSource::Msl { program } => program,
+        };
+        let wants_screen_texture = source.contains("_ScreenTexture");
+        let shader = ctx.new_shader(shader, shader_meta)?;
         Ok(self.pipelines.make_pipeline(
             ctx,
             shader,
@@ -627,11 +650,11 @@ impl QuadGl {
         ))
     }
 
-    pub(crate) fn clear(&mut self, ctx: &mut miniquad::Context, color: Color) {
+    pub(crate) fn clear(&mut self, ctx: &mut dyn miniquad::RenderingBackend, color: Color) {
         let clear = PassAction::clear_color(color.r, color.g, color.b, color.a);
 
         if let Some(current_pass) = self.state.render_pass {
-            ctx.begin_pass(current_pass, clear);
+            ctx.begin_pass(Some(current_pass), clear);
         } else {
             ctx.begin_default_pass(clear);
         }
@@ -648,37 +671,41 @@ impl QuadGl {
     /// Reset internal state to known default
     pub fn reset(&mut self) {
         self.state.clip = None;
-        self.state.texture = self.white_texture;
+        self.state.texture = None;
         self.state.model_stack = vec![glam::Mat4::IDENTITY];
 
         self.draw_calls_count = 0;
     }
 
-    pub fn draw(&mut self, ctx: &mut miniquad::Context, projection: glam::Mat4) {
+    pub fn draw(&mut self, ctx: &mut dyn miniquad::RenderingBackend, projection: glam::Mat4) {
+        let white_texture = self.white_texture;
+
         for _ in 0..self.draw_calls.len() - self.draw_calls_bindings.len() {
-            let vertex_buffer = Buffer::stream(
-                ctx,
+            let vertex_buffer = ctx.new_buffer(
                 BufferType::VertexBuffer,
-                self.max_vertices * std::mem::size_of::<Vertex>(),
+                BufferUsage::Stream,
+                BufferSource::empty::<Vertex>(self.max_vertices),
             );
-            let index_buffer = Buffer::stream(
-                ctx,
+            let index_buffer = ctx.new_buffer(
                 BufferType::IndexBuffer,
-                self.max_indices * std::mem::size_of::<u16>(),
+                BufferUsage::Stream,
+                BufferSource::empty::<u16>(self.max_indices),
             );
             let bindings = Bindings {
                 vertex_buffers: vec![vertex_buffer],
                 index_buffer,
-                images: vec![Texture::empty(), Texture::empty()],
+                images: vec![white_texture, white_texture],
             };
 
             self.draw_calls_bindings.push(bindings);
         }
         assert_eq!(self.draw_calls_bindings.len(), self.draw_calls.len());
 
-        let (screen_width, screen_height) = ctx.screen_size();
+        let (screen_width, screen_height) = miniquad::window::screen_size();
         let time = (miniquad::date::now() - self.start_time) as f32;
         let time = glam::vec4(time, time.sin(), time.cos(), 0.);
+
+        let mut current_pass: Option<Option<RenderPass>> = None;
 
         for (dc, bindings) in self.draw_calls[0..self.draw_calls_count]
             .iter_mut()
@@ -687,34 +714,57 @@ impl QuadGl {
             let pipeline = self.pipelines.get_quad_pipeline_mut(dc.pipeline);
 
             let (width, height) = if let Some(render_pass) = dc.render_pass {
-                let render_texture = render_pass.texture(ctx);
-
-                (render_texture.width, render_texture.height)
+                let render_texture = ctx.render_pass_texture(render_pass);
+                let (width, height) = ctx.texture_size(render_texture);
+                (width, height)
             } else {
                 (screen_width as u32, screen_height as u32)
             };
 
             if pipeline.wants_screen_texture {
+                if current_pass.is_some() {
+                    ctx.end_render_pass();
+                    current_pass = None;
+                }
                 self.state.snapshotter.snapshot(ctx, dc.render_pass);
             }
 
-            if let Some(render_pass) = dc.render_pass {
-                ctx.begin_pass(render_pass, PassAction::Nothing);
-            } else {
-                ctx.begin_default_pass(PassAction::Nothing);
+            if current_pass != Some(dc.render_pass) {
+                if current_pass.is_some() {
+                    ctx.end_render_pass();
+                }
+                if let Some(render_pass) = dc.render_pass {
+                    ctx.begin_pass(Some(render_pass), PassAction::Nothing);
+                } else {
+                    ctx.begin_default_pass(PassAction::Nothing);
+                }
+                current_pass = Some(dc.render_pass);
             }
 
-            bindings.vertex_buffers[0].update(ctx, dc.vertices());
-            bindings.index_buffer.update(ctx, dc.indices());
-
-            bindings.images[0] = dc.texture;
-            bindings.images[1] = self.state.snapshotter.screen_texture.map_or_else(
-                || Texture::empty(),
-                |texture| texture.raw_miniquad_texture_handle(),
+            ctx.buffer_update(
+                bindings.vertex_buffers[0],
+                BufferSource::slice(
+                    &self.batch_vertex_buffer
+                        [dc.vertices_start..(dc.vertices_start + dc.vertices_count)],
+                ),
             );
+            ctx.buffer_update(
+                bindings.index_buffer,
+                BufferSource::slice(
+                    &self.batch_index_buffer
+                        [dc.indices_start..(dc.indices_start + dc.indices_count)],
+                ),
+            );
+
+            bindings.images[0] = dc.texture.unwrap_or(white_texture);
+            bindings.images[1] = self
+                .state
+                .snapshotter
+                .screen_texture
+                .unwrap_or(white_texture);
             bindings
                 .images
-                .resize(2 + pipeline.textures.len(), Texture::empty());
+                .resize(2 + pipeline.textures.len(), white_texture);
 
             for (pos, name) in pipeline.textures.iter().enumerate() {
                 if let Some(texture) = pipeline.textures_data.get(name).copied() {
@@ -748,7 +798,6 @@ impl QuadGl {
                 pipeline.uniforms_data.len(),
             );
             ctx.draw(0, dc.indices_count as i32, 1);
-            ctx.end_render_pass();
 
             if dc.capture {
                 telemetry::track_drawcall(&pipeline.pipeline, bindings, dc.indices_count);
@@ -756,9 +805,17 @@ impl QuadGl {
 
             dc.vertices_count = 0;
             dc.indices_count = 0;
+            dc.vertices_start = 0;
+            dc.indices_start = 0;
+        }
+
+        if current_pass.is_some() {
+            ctx.end_render_pass();
         }
 
         self.draw_calls_count = 0;
+        self.batch_index_buffer.clear();
+        self.batch_vertex_buffer.clear();
     }
 
     pub(crate) fn capture(&mut self, capture: bool) {
@@ -773,11 +830,11 @@ impl QuadGl {
         crate::get_context().projection_matrix()
     }
 
-    pub fn get_active_render_pass(&self) -> Option<RenderPass> {
+    pub const fn get_active_render_pass(&self) -> Option<RenderPass> {
         self.state.render_pass
     }
 
-    pub fn is_depth_test_enabled(&self) -> bool {
+    pub const fn is_depth_test_enabled(&self) -> bool {
         self.state.depth_test_enable
     }
 
@@ -789,8 +846,13 @@ impl QuadGl {
         self.state.depth_test_enable = enable;
     }
 
-    pub fn texture(&mut self, texture: Option<Texture2D>) {
-        self.state.texture = texture.map_or(self.white_texture, |t| t.texture);
+    pub fn texture(&mut self, texture: Option<&Texture2D>) {
+        let ctx = crate::get_context();
+        self.state.texture = texture.map(|t| ctx.raw_miniquad_id(&t.texture));
+    }
+
+    pub fn get_scissor(&mut self) -> Option<(i32, i32, i32, i32)> {
+        self.state.clip
     }
 
     pub fn scissor(&mut self, clip: Option<(i32, i32, i32, i32)>) {
@@ -801,8 +863,13 @@ impl QuadGl {
         self.state.viewport = viewport;
     }
 
-    pub fn get_viewport(&self) -> Option<(i32, i32, i32, i32)> {
-        self.state.viewport
+    pub fn get_viewport(&self) -> (i32, i32, i32, i32) {
+        self.state.viewport.unwrap_or((
+            0,
+            0,
+            crate::window::screen_width() as _,
+            crate::window::screen_height() as _,
+        ))
     }
 
     pub fn push_model_matrix(&mut self, matrix: glam::Mat4) {
@@ -816,6 +883,10 @@ impl QuadGl {
     }
 
     pub fn pipeline(&mut self, pipeline: Option<GlPipeline>) {
+        if self.state.pipeline == pipeline {
+            return;
+        }
+
         self.state.break_batching = true;
         self.state.pipeline = pipeline;
     }
@@ -824,8 +895,8 @@ impl QuadGl {
         self.state.draw_mode = mode;
     }
 
-    pub fn geometry(&mut self, vertices: &[impl Into<VertexInterop> + Copy], indices: &[u16]) {
-        if vertices.len() > self.max_vertices || indices.len() > self.max_indices {
+    pub fn geometry(&mut self, vertices: &[Vertex], indices: &[u16]) {
+        if vertices.len() >= self.max_vertices || indices.len() >= self.max_indices {
             warn!("geometry() exceeded max drawcall size, clamping");
         }
 
@@ -874,8 +945,6 @@ impl QuadGl {
                     pip,
                     uniforms.clone(),
                     self.state.render_pass,
-                    self.max_vertices,
-                    self.max_indices,
                 ));
             }
             self.draw_calls[self.draw_calls_count].texture = self.state.texture;
@@ -888,21 +957,21 @@ impl QuadGl {
             self.draw_calls[self.draw_calls_count].pipeline = pip;
             self.draw_calls[self.draw_calls_count].render_pass = self.state.render_pass;
             self.draw_calls[self.draw_calls_count].capture = self.state.capture;
+            self.draw_calls[self.draw_calls_count].indices_start = self.batch_index_buffer.len();
+            self.draw_calls[self.draw_calls_count].vertices_start = self.batch_vertex_buffer.len();
 
             self.draw_calls_count += 1;
             self.state.break_batching = false;
         };
         let dc = &mut self.draw_calls[self.draw_calls_count - 1];
 
-        for i in 0..vertices.len() {
-            dc.vertices[dc.vertices_count + i] = vertices[i].into().into();
-        }
+        self.batch_vertex_buffer.extend(vertices);
+        self.batch_index_buffer
+            .extend(indices.iter().map(|x| *x + dc.vertices_count as u16));
 
-        for i in 0..indices.len() {
-            dc.indices[dc.indices_count + i] = indices[i] + dc.vertices_count as u16;
-        }
         dc.vertices_count += vertices.len();
         dc.indices_count += indices.len();
+
         dc.texture = self.state.texture;
     }
 
@@ -917,6 +986,18 @@ impl QuadGl {
             .get_quad_pipeline_mut(pipeline)
             .set_uniform(name, uniform);
     }
+    pub fn set_uniform_array<T: ToBytes>(
+        &mut self,
+        pipeline: GlPipeline,
+        name: &str,
+        uniform: &[T],
+    ) {
+        self.state.break_batching = true;
+
+        self.pipelines
+            .get_quad_pipeline_mut(pipeline)
+            .set_uniform_array(name, uniform);
+    }
 
     pub fn set_texture(&mut self, pipeline: GlPipeline, name: &str, texture: Texture2D) {
         let pipeline = self.pipelines.get_quad_pipeline_mut(pipeline);
@@ -930,41 +1011,46 @@ impl QuadGl {
                     name, pipeline.textures
                 )
             });
+        let quad_texture = texture.raw_miniquad_id();
         *pipeline
             .textures_data
             .entry(name.to_owned())
-            .or_insert(texture.texture) = texture.texture;
+            .or_insert(quad_texture) = quad_texture;
     }
 
     pub(crate) fn update_drawcall_capacity(
         &mut self,
-        ctx: &mut Context,
+        ctx: &mut dyn miniquad::RenderingBackend,
         max_vertices: usize,
         max_indices: usize,
     ) {
         self.max_vertices = max_vertices;
         self.max_indices = max_indices;
+        self.draw_calls_count = 0;
 
         for draw_call in &mut self.draw_calls {
-            draw_call.vertices =
-                vec![Vertex::new(0., 0., 0., 0., 0., Color::new(0.0, 0.0, 0.0, 0.0)); max_vertices];
-            draw_call.indices = vec![0; max_indices];
+            draw_call.indices_start = 0;
+            draw_call.vertices_start = 0;
         }
         for binding in &mut self.draw_calls_bindings {
-            let vertex_buffer = Buffer::stream(
-                ctx,
+            ctx.delete_buffer(binding.index_buffer);
+            for vertex_buffer in &binding.vertex_buffers {
+                ctx.delete_buffer(*vertex_buffer);
+            }
+            let vertex_buffer = ctx.new_buffer(
                 BufferType::VertexBuffer,
-                self.max_vertices * std::mem::size_of::<Vertex>(),
+                BufferUsage::Stream,
+                BufferSource::empty::<Vertex>(self.max_vertices),
             );
-            let index_buffer = Buffer::stream(
-                ctx,
+            let index_buffer = ctx.new_buffer(
                 BufferType::IndexBuffer,
-                self.max_indices * std::mem::size_of::<u16>(),
+                BufferUsage::Stream,
+                BufferSource::empty::<u16>(self.max_indices),
             );
             *binding = Bindings {
                 vertex_buffers: vec![vertex_buffer],
                 index_buffer,
-                images: vec![Texture::empty(), Texture::empty()],
+                images: vec![self.white_texture, self.white_texture],
             };
         }
     }
@@ -977,6 +1063,7 @@ mod shader {
     attribute vec3 position;
     attribute vec2 texcoord;
     attribute vec4 color0;
+    attribute vec4 normal;
 
     varying lowp vec2 uv;
     varying lowp vec4 color;
@@ -1000,6 +1087,46 @@ mod shader {
         gl_FragColor = color * texture2D(Texture, uv) ;
     }"#;
 
+    pub const METAL: &str = r#"
+#include <metal_stdlib>
+    using namespace metal;
+
+    struct Uniforms
+    {
+        float4x4 Model;
+        float4x4 Projection;
+    };
+
+    struct Vertex
+    {
+        float3 position    [[attribute(0)]];
+        float2 texcoord    [[attribute(1)]];
+        float4 color0      [[attribute(2)]];
+    };
+
+    struct RasterizerData
+    {
+        float4 position [[position]];
+        float4 color [[user(locn0)]];
+        float2 uv [[user(locn1)]];
+    };
+
+    vertex RasterizerData vertexShader(Vertex v [[stage_in]], constant Uniforms& uniforms [[buffer(0)]])
+    {
+        RasterizerData out;
+
+        out.position = uniforms.Model * uniforms.Projection * float4(v.position, 1);
+        out.color = v.color0 / 255.0;
+        out.uv = v.texcoord;
+
+        return out;
+    }
+
+    fragment float4 fragmentShader(RasterizerData in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler texSmplr [[sampler(0)]])
+    {
+        return in.color * tex.sample(texSmplr, in.uv);
+    }
+    "#;
     pub fn uniforms() -> Vec<(&'static str, UniformType)> {
         vec![
             ("Projection", UniformType::Mat4),

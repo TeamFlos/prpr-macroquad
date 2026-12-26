@@ -58,8 +58,10 @@ async fn main() {
     };
 
     let mut material = load_material(
-        &vertex_shader,
-        &fragment_shader,
+        ShaderSource::Glsl {
+            vertex: &vertex_shader,
+            fragment: &fragment_shader,
+        },
         MaterialParams {
             pipeline_params,
             ..Default::default()
@@ -101,11 +103,11 @@ async fn main() {
             Color::new(0.75, 0.75, 0.75, 0.75),
         );
 
-        gl_use_material(material);
+        gl_use_material(&material);
         match mesh {
-            Mesh::Plane => draw_plane(vec3(0., 2., 0.), vec2(5., 5.), ferris, WHITE),
-            Mesh::Sphere => draw_sphere(vec3(0., 6., 0.), 5., ferris, WHITE),
-            Mesh::Cube => draw_cube(vec3(0., 5., 0.), vec3(10., 10., 10.), ferris, WHITE),
+            Mesh::Plane => draw_plane(vec3(0., 2., 0.), vec2(5., 5.), Some(&ferris), WHITE),
+            Mesh::Sphere => draw_sphere(vec3(0., 6., 0.), 5., Some(&ferris), WHITE),
+            Mesh::Cube => draw_cube(vec3(0., 5., 0.), vec3(10., 10., 10.), Some(&ferris), WHITE),
         }
         gl_use_default_material();
 
@@ -143,7 +145,7 @@ async fn main() {
                 ui.separator();
 
                 for (i, (name, uniform)) in uniforms.iter_mut().enumerate() {
-                    ui.label(None, &format!("{}", name));
+                    ui.label(None, &format!("{name}"));
                     ui.same_line(120.0);
 
                     match uniform {
@@ -308,7 +310,7 @@ async fn main() {
                     );
                     canvas.image(
                         Rect::new(cursor.x, cursor.y + 20.0, 200.0, 200.0),
-                        color_picker_texture,
+                        &color_picker_texture,
                     );
 
                     if x >= 0 && x < 200 && y >= 0 && y < 200 {
@@ -335,12 +337,14 @@ async fn main() {
         if need_update {
             let uniforms = uniforms
                 .iter()
-                .map(|(name, uniform)| (name.clone(), uniform.uniform_type()))
+                .map(|(name, uniform)| UniformDesc::new(name, uniform.uniform_type()))
                 .collect::<Vec<_>>();
 
             match load_material(
-                &vertex_shader,
-                &fragment_shader,
+                ShaderSource::Glsl {
+                    vertex: &vertex_shader,
+                    fragment: &fragment_shader,
+                },
                 MaterialParams {
                     pipeline_params,
                     uniforms,
@@ -348,13 +352,11 @@ async fn main() {
                 },
             ) {
                 Ok(new_material) => {
-                    material.delete();
-
                     material = new_material;
                     error = None;
                 }
                 Err(err) => {
-                    error = Some(format!("{:#?}", err));
+                    error = Some(format!("{err:#?}"));
                 }
             }
         }
