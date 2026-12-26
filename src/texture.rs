@@ -683,6 +683,18 @@ impl Texture2D {
         Texture2D::unmanaged(ctx.gl.white_texture)
     }
 
+    pub fn new_empty(width: u32, height: u32) -> Texture2D {
+        let texture = get_quad_context().new_render_texture(miniquad::TextureParams {
+            width,
+            height,
+            ..Default::default()
+        });
+        let ctx = get_context();
+        let texture = ctx.textures.store_texture(texture);
+
+        Texture2D { texture }
+    }
+
     /// Creates a Texture2D from a slice of bytes that contains an encoded image.
     ///
     /// If `format` is None, it will make an educated guess on the

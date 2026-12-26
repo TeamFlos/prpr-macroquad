@@ -31,7 +31,10 @@ pub async fn load_file(path: &str) -> Result<Vec<u8>, Error> {
 
     #[cfg(not(target_os = "android"))]
     let path = if let Some(ref pc_assets) = crate::get_context().pc_assets_folder {
-        format!("{pc_assets}/{path}")
+        std::path::Path::new(pc_assets)
+            .join(path)
+            .display()
+            .to_string()
     } else {
         path.to_string()
     };
