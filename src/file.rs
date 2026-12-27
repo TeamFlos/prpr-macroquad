@@ -1,6 +1,9 @@
 //! Cross platform file management functions.
 
 use crate::{exec, Error};
+use std::sync::Mutex;
+
+static PC_ASSETS_FOLDER: Mutex<Option<String>> = Mutex::new(None);
 
 /// Load file from the path and block until its loaded
 /// Will use filesystem on PC and do http request on web
@@ -30,7 +33,7 @@ pub async fn load_file(path: &str) -> Result<Vec<u8>, Error> {
     let _ = std::env::set_current_dir(std::env::current_exe().unwrap().parent().unwrap());
 
     #[cfg(not(target_os = "android"))]
-    let path = if let Some(ref pc_assets) = crate::get_context().pc_assets_folder {
+    let path = if let Some(ref pc_assets) = *PC_ASSETS_FOLDER.lock().unwrap() {
         std::path::Path::new(pc_assets)
             .join(path)
             .display()
@@ -75,5 +78,5 @@ pub async fn load_string(path: &str) -> Result<String, Error> {
 /// But right now to resolve this situation and keep pathes consistent across platforms
 /// `set_pc_assets_folder("assets");`call before first `load_file`/`load_texture` will allow using same pathes on PC and Android.
 pub fn set_pc_assets_folder(path: &str) {
-    crate::get_context().pc_assets_folder = Some(path.to_string());
+    *PC_ASSETS_FOLDER.lock().unwrap() = Some(path.to_string());
 }
