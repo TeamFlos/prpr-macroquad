@@ -48,14 +48,14 @@ async fn main() {
             }
 
             draw_texture(
-                rustacean_tex,
+                &rustacean_tex,
                 rustaceane.pos.x,
                 rustaceane.pos.y,
                 rustaceane.color,
             );
         }
 
-        draw_text(format!("FPS: {}", get_fps()).as_str(), 0., 16., 32., WHITE);
+        draw_fps();
         draw_text(
             format!("Rustaceanes: {}", rustaceanes.len()).as_str(),
             0.,

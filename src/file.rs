@@ -1,33 +1,13 @@
 //! Cross platform file management functions.
 
-use std::path::Path;
+use crate::{exec, Error};
+use std::sync::Mutex;
 
-use crate::exec;
-
-#[derive(Debug)]
-pub struct FileError {
-    pub kind: miniquad::fs::Error,
-    pub path: String,
-}
-
-impl std::error::Error for FileError {}
-impl std::fmt::Display for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "Couldn't load file {}: {}", self.path, self.kind)
-    }
-}
-impl FileError {
-    pub fn new(kind: miniquad::fs::Error, path: &str) -> Self {
-        Self {
-            kind,
-            path: path.to_string(),
-        }
-    }
-}
+static PC_ASSETS_FOLDER: Mutex<Option<String>> = Mutex::new(None);
 
 /// Load file from the path and block until its loaded
 /// Will use filesystem on PC and do http request on web
-pub async fn load_file(path: &str) -> Result<Vec<u8>, FileError> {
+pub async fn load_file(path: &str) -> Result<Vec<u8>, Error> {
     fn load_file_inner(path: &str) -> exec::FileLoadingFuture {
         use std::sync::{Arc, Mutex};
 
@@ -39,20 +19,25 @@ pub async fn load_file(path: &str) -> Result<Vec<u8>, FileError> {
             let err_path = path.clone();
 
             miniquad::fs::load_file(&path, move |bytes| {
-                *contents.lock().unwrap() =
-                    Some(bytes.map_err(|kind| FileError::new(kind, &err_path)));
+                *contents.lock().unwrap() = Some(bytes.map_err(|kind| Error::FileError {
+                    kind,
+                    path: err_path.clone(),
+                }));
             });
         }
 
         exec::FileLoadingFuture { contents }
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     let _ = std::env::set_current_dir(std::env::current_exe().unwrap().parent().unwrap());
 
     #[cfg(not(target_os = "android"))]
-    let path = if let Some(ref pc_assets) = crate::get_context().pc_assets_folder {
-        Path::new(pc_assets).join(path).display().to_string()
+    let path = if let Some(ref pc_assets) = *PC_ASSETS_FOLDER.lock().unwrap() {
+        std::path::Path::new(pc_assets)
+            .join(path)
+            .display()
+            .to_string()
     } else {
         path.to_string()
     };
@@ -63,7 +48,7 @@ pub async fn load_file(path: &str) -> Result<Vec<u8>, FileError> {
 /// Load string from the path and block until its loaded.
 /// Right now this will use load_file and `from_utf8_lossy` internally, but
 /// implementation details may change in the future
-pub async fn load_string(path: &str) -> Result<String, FileError> {
+pub async fn load_string(path: &str) -> Result<String, Error> {
     let data = load_file(path).await?;
 
     Ok(String::from_utf8_lossy(&data).to_string())
@@ -93,5 +78,5 @@ pub async fn load_string(path: &str) -> Result<String, FileError> {
 /// But right now to resolve this situation and keep pathes consistent across platforms
 /// `set_pc_assets_folder("assets");`call before first `load_file`/`load_texture` will allow using same pathes on PC and Android.
 pub fn set_pc_assets_folder(path: &str) {
-    crate::get_context().pc_assets_folder = Some(path.to_string());
+    *PC_ASSETS_FOLDER.lock().unwrap() = Some(path.to_string());
 }

@@ -7,8 +7,9 @@ use std::collections::HashMap;
 mod error;
 mod tiled;
 
+use core::f32::consts::PI;
 pub use error::Error;
-pub use tiled::layer::Property;
+pub use tiled::{Property, PropertyVal};
 
 #[derive(Debug, Clone)]
 pub struct Object {
@@ -30,6 +31,10 @@ pub struct Object {
     pub properties: HashMap<String, String>,
 }
 
+/// Flip operation application order:
+/// 1. flip diagonally
+/// 2. flip horizontally
+/// 3. flip vertically
 #[derive(Debug)]
 pub struct Tile {
     /// id in the tileset
@@ -38,14 +43,26 @@ pub struct Tile {
     pub tileset: String,
     /// "type" from tiled
     pub attrs: String,
+    /// Whether the tile is horizontally flipped
+    pub flip_x: bool,
+    /// Whether the tile is vertically flipped
+    pub flip_y: bool,
+    /// Whether the tile is anti-diagonally flipped
+    /// (equivalent to a 90 degree clockwise rotation followed by a horizontal flip)
+    pub flip_d: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Layer {
     pub objects: Vec<Object>,
     pub width: u32,
     pub height: u32,
     pub data: Vec<Option<Tile>>,
+    /// imagelayer
+    pub opacity: f32,
+    pub image: Option<Texture2D>,
+    pub offsetx: Option<f32>,
+    pub offsety: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -80,8 +97,28 @@ pub struct Map {
     pub raw_tiled_map: tiled::Map,
 }
 
+pub struct TileFlippedParams {
+    flip_x: bool,
+    flip_y: bool,
+    flip_d: bool,
+}
+
+impl Default for TileFlippedParams {
+    fn default() -> Self {
+        TileFlippedParams {
+            flip_x: false,
+            flip_y: false,
+            flip_d: false,
+        }
+    }
+}
+
 impl Map {
     pub fn spr(&self, tileset: &str, sprite: u32, dest: Rect) {
+        self.spr_flip(tileset, sprite, dest, TileFlippedParams::default())
+    }
+
+    pub fn spr_flip(&self, tileset: &str, sprite: u32, dest: Rect, flip: TileFlippedParams) {
         if self.tilesets.contains_key(tileset) == false {
             panic!(
                 "No such tileset: {}, tilesets available: {:?}",
@@ -92,8 +129,15 @@ impl Map {
         let tileset = &self.tilesets[tileset];
         let spr_rect = tileset.sprite_rect(sprite);
 
+        let rotation = if flip.flip_d {
+            // diagonal flip
+            -PI / 2.0
+        } else {
+            0.0
+        };
+
         draw_texture_ex(
-            tileset.texture,
+            &tileset.texture,
             dest.x,
             dest.y,
             WHITE,
@@ -105,6 +149,9 @@ impl Map {
                     spr_rect.w + 2.0,
                     spr_rect.h + 2.0,
                 )),
+                flip_x: flip.flip_x,
+                flip_y: flip.flip_y ^ flip.flip_d,
+                rotation: rotation,
                 ..Default::default()
             },
         );
@@ -114,7 +161,7 @@ impl Map {
         let tileset = &self.tilesets[tileset];
 
         draw_texture_ex(
-            tileset.texture,
+            &tileset.texture,
             dest.x,
             dest.y,
             WHITE,
@@ -171,9 +218,47 @@ impl Map {
 
         for (tileset, tileset_layer) in &separated_by_ts {
             for (tile, rect) in tileset_layer {
-                self.spr(tileset, tile.id, *rect);
+                self.spr_flip(
+                    tileset,
+                    tile.id,
+                    *rect,
+                    TileFlippedParams {
+                        flip_x: tile.flip_x,
+                        flip_y: tile.flip_y,
+                        flip_d: tile.flip_d,
+                    },
+                );
             }
         }
+    }
+
+    pub fn draw_imglayer(&self, layer: &str, dest: Rect, source: Option<Rect>) {
+        assert!(self.layers.contains_key(layer), "No such layer: {}", layer);
+        let layer = &self.layers[layer];
+        assert!(layer.image.is_some(), "No texture found.");
+        let img_texture = layer.image.clone().unwrap();
+        let dest_width_frac =
+            img_texture.width() / (self.raw_tiled_map.width * self.raw_tiled_map.tilewidth) as f32;
+        let dest_height_frac =
+            img_texture.height() / (self.raw_tiled_map.height * self.raw_tiled_map.height) as f32;
+
+        let source = source.unwrap_or(Rect::new(0., 0., img_texture.width(), img_texture.height()));
+        draw_texture_ex(
+            &img_texture,
+            (layer.offsetx.unwrap() - source.x) / source.w * dest.w + dest.x,
+            (layer.offsety.unwrap() - source.y) / source.h * dest.h + dest.y,
+            Color {
+                r: 255.,
+                g: 255.,
+                b: 255.,
+                a: layer.opacity,
+            },
+            DrawTextureParams {
+                dest_size: Some(vec2(dest.w * dest_width_frac, dest.h * dest_height_frac)),
+                source: Some(source),
+                ..Default::default()
+            },
+        );
     }
 
     pub fn tiles(&self, layer: &str, rect: impl Into<Option<Rect>>) -> TilesIterator {
@@ -258,6 +343,9 @@ pub fn load_map(
     textures: &[(&str, Texture2D)],
     external_tilesets: &[(&str, &str)],
 ) -> Result<Map, error::Error> {
+    // Tiled reserves 4 high bits for flip flags
+    const TILE_FLIP_FLAGS: u32 = 0b11110000000000000000000000000000;
+
     let map: tiled::Map = DeJson::deserialize_json(data)?;
 
     let mut layers = HashMap::new();
@@ -277,7 +365,7 @@ pub fn load_map(
             map_tileset
         };
 
-        let texture = textures
+        let texture = &textures
             .iter()
             .find(|(name, _)| *name == tileset.image)
             .ok_or(error::Error::TextureNotFound {
@@ -288,7 +376,7 @@ pub fn load_map(
         tilesets.insert(
             tileset.name.clone(),
             TileSet {
-                texture,
+                texture: texture.clone(),
                 columns: tileset.columns as _,
                 margin: tileset.margin,
                 spacing: tileset.spacing,
@@ -333,6 +421,8 @@ pub fn load_map(
         }
 
         let find_tileset = |tile: u32| {
+            // Discard flip flags
+            let tile = tile & !TILE_FLIP_FLAGS;
             map_tilesets.iter().find(|tileset| {
                 tile >= tileset.firstgid && tile < tileset.firstgid + tileset.tilecount
             })
@@ -340,37 +430,84 @@ pub fn load_map(
 
         layers.insert(
             layer.name.clone(),
-            Layer {
-                objects,
-                width: layer.width,
-                height: layer.height,
-                data: layer
-                    .data
-                    .iter()
-                    .map(|tile| {
-                        find_tileset(*tile).map(|tileset| {
-                            let attrs = tileset
-                                .tiles
-                                .iter()
-                                .find(|t| t.id as u32 == *tile - tileset.firstgid)
-                                .and_then(|tile| tile.ty.clone())
-                                .unwrap_or("".to_owned());
+            match layer.ty.as_str() {
+                "tilelayer" | "objectgroup" => Layer {
+                    objects,
+                    width: layer.width,
+                    height: layer.height,
+                    data: layer
+                        .data
+                        .iter()
+                        .map(|tile| {
+                            find_tileset(*tile).map(|tileset| {
+                                let flip_flags = (*tile & TILE_FLIP_FLAGS) >> 28;
+                                let tile = *tile & !TILE_FLIP_FLAGS;
 
-                            Tile {
-                                id: *tile - tileset.firstgid,
-                                tileset: tileset.name.clone(),
-                                attrs,
-                            }
+                                let attrs = tileset
+                                    .tiles
+                                    .iter()
+                                    .find(|t| t.id as u32 == tile - tileset.firstgid)
+                                    .and_then(|tile| tile.ty.clone())
+                                    .unwrap_or("".to_owned());
+
+                                Tile {
+                                    id: tile - tileset.firstgid,
+                                    tileset: tileset.name.clone(),
+                                    attrs,
+                                    flip_x: (flip_flags & 0b1000) != 0,
+                                    flip_y: (flip_flags & 0b0100) != 0,
+                                    flip_d: (flip_flags & 0b0010) != 0,
+                                }
+                            })
                         })
+                        .collect::<Vec<_>>(),
+                    opacity: layer.opacity,
+                    ..Default::default()
+                },
+                "imagelayer" => {
+                    let img_name = layer.image.clone().unwrap();
+                    if img_name == "" {
+                        continue;
+                    }
+                    let offsetx = match layer.offsetx {
+                        Some(x) => Some(x as f32),
+                        None => Some(0f32),
+                    };
+                    let offsety = match layer.offsety {
+                        Some(y) => Some(y as f32),
+                        None => Some(0f32),
+                    };
+                    let img_texture = &textures
+                        .iter()
+                        .find(|(name, _)| *name == img_name)
+                        .ok_or(error::Error::TextureNotFound { texture: img_name })?
+                        .1;
+
+                    Layer {
+                        image: Some(img_texture.clone()),
+                        opacity: layer.opacity,
+                        offsetx,
+                        offsety,
+                        ..Default::default()
+                    }
+                }
+                layer_type => {
+                    return Err(error::Error::LayerTypeNotFound {
+                        layer_type: layer_type.to_string(),
                     })
-                    .collect::<Vec<_>>(),
+                }
             },
         );
     }
 
+    // Some external tilesets could be resolved, so we
+    // include the new "map_tilesets"
     Ok(Map {
         layers,
         tilesets,
-        raw_tiled_map: map,
+        raw_tiled_map: tiled::Map {
+            tilesets: map_tilesets,
+            ..map
+        },
     })
 }

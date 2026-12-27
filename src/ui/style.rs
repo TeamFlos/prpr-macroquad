@@ -1,17 +1,23 @@
 use crate::{
     color::Color,
     math::RectOffset,
-    text::{atlas::Atlas, FontError, FontInternal},
+    text::{
+        atlas::{Atlas, SpriteKey},
+        Font,
+    },
     texture::Image,
     ui::ElementState,
+    Error,
 };
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 pub struct StyleBuilder {
-    atlas: Rc<RefCell<Atlas>>,
-    font: Rc<RefCell<FontInternal>>,
+    atlas: Arc<Mutex<Atlas>>,
+    font: Arc<Mutex<Font>>,
     font_size: u16,
     text_color: Color,
     text_color_hovered: Color,
@@ -31,10 +37,7 @@ pub struct StyleBuilder {
 }
 
 impl StyleBuilder {
-    pub(crate) fn new(
-        default_font: Rc<RefCell<FontInternal>>,
-        atlas: Rc<RefCell<Atlas>>,
-    ) -> StyleBuilder {
+    pub(crate) fn new(default_font: Arc<Mutex<Font>>, atlas: Arc<Mutex<Atlas>>) -> StyleBuilder {
         StyleBuilder {
             atlas,
             font: default_font,
@@ -57,11 +60,21 @@ impl StyleBuilder {
         }
     }
 
-    pub fn font(self, ttf_bytes: &[u8]) -> Result<StyleBuilder, FontError> {
-        let font = FontInternal::load_from_bytes(self.atlas.clone(), ttf_bytes)?;
+    pub fn with_font(self, font: &Font) -> Result<StyleBuilder, Error> {
+        let mut font = font.clone();
+        font.set_atlas(self.atlas.clone());
+        font.set_characters(Arc::new(Mutex::new(HashMap::new())));
+        Ok(StyleBuilder {
+            font: Arc::new(Mutex::new(font)),
+            ..self
+        })
+    }
+
+    pub fn font(self, ttf_bytes: &[u8]) -> Result<StyleBuilder, Error> {
+        let font = Font::load_from_bytes(self.atlas.clone(), ttf_bytes)?;
 
         Ok(StyleBuilder {
-            font: Rc::new(RefCell::new(font)),
+            font: Arc::new(Mutex::new(font)),
             ..self
         })
     }
@@ -146,14 +159,14 @@ impl StyleBuilder {
 
     pub fn color_selected(self, color_selected: Color) -> StyleBuilder {
         StyleBuilder {
-            color_selected: color_selected,
+            color_selected,
             ..self
         }
     }
 
     pub fn color_selected_hovered(self, color_selected_hovered: Color) -> StyleBuilder {
         StyleBuilder {
-            color_selected_hovered: color_selected_hovered,
+            color_selected_hovered,
             ..self
         }
     }
@@ -173,7 +186,7 @@ impl StyleBuilder {
     }
 
     pub fn build(self) -> Style {
-        let mut atlas = self.atlas.borrow_mut();
+        let mut atlas = self.atlas.lock().unwrap();
 
         let background = self.background.map(|image| {
             let id = atlas.new_unique_id();
@@ -217,9 +230,9 @@ impl StyleBuilder {
 
 #[derive(Debug, Clone)]
 pub struct Style {
-    pub(crate) background: Option<u64>,
-    pub(crate) background_hovered: Option<u64>,
-    pub(crate) background_clicked: Option<u64>,
+    pub(crate) background: Option<SpriteKey>,
+    pub(crate) background_hovered: Option<SpriteKey>,
+    pub(crate) background_clicked: Option<SpriteKey>,
     pub(crate) color: Color,
     pub(crate) color_inactive: Option<Color>,
     pub(crate) color_hovered: Color,
@@ -236,7 +249,7 @@ pub struct Style {
     /// Maybe be negative to compensate background_margin when content should overlap the
     /// borders
     pub(crate) margin: Option<RectOffset>,
-    pub(crate) font: Rc<RefCell<FontInternal>>,
+    pub(crate) font: Arc<Mutex<Font>>,
     pub(crate) text_color: Color,
     pub(crate) text_color_hovered: Color,
     pub(crate) text_color_clicked: Color,
@@ -245,7 +258,7 @@ pub struct Style {
 }
 
 impl Style {
-    fn default(font: Rc<RefCell<FontInternal>>) -> Style {
+    fn default(font: Arc<Mutex<Font>>) -> Style {
         Style {
             background: None,
             background_margin: None,
@@ -313,10 +326,10 @@ impl Style {
 
         if focused == false {
             return self.color_inactive.unwrap_or(Color::from_rgba(
-                (self.color.r as f32 * 255.) as u8,
-                (self.color.g as f32 * 255.) as u8,
-                (self.color.b as f32 * 255.) as u8,
-                (self.color.a as f32 * 255. * 0.8) as u8,
+                (self.color.r * 255.) as u8,
+                (self.color.g * 255.) as u8,
+                (self.color.b * 255.) as u8,
+                (self.color.a * 255. * 0.8) as u8,
             ));
         }
         if clicked {
@@ -336,7 +349,7 @@ impl Style {
         self.color
     }
 
-    pub(crate) fn background_sprite(&self, element_state: ElementState) -> Option<u64> {
+    pub(crate) const fn background_sprite(&self, element_state: ElementState) -> Option<SpriteKey> {
         let ElementState {
             clicked, hovered, ..
         } = element_state;
@@ -366,6 +379,7 @@ pub struct Skin {
     pub scrollbar_handle_style: Style,
     pub checkbox_style: Style,
     pub group_style: Style,
+    pub progress_bar_style: Style,
 
     pub margin: f32,
     pub title_height: f32,
@@ -375,7 +389,7 @@ pub struct Skin {
 }
 
 impl Skin {
-    pub(crate) fn new(atlas: Rc<RefCell<Atlas>>, default_font: Rc<RefCell<FontInternal>>) -> Self {
+    pub(crate) fn new(atlas: Arc<Mutex<Atlas>>, default_font: Arc<Mutex<Font>>) -> Self {
         Skin {
             label_style: Style {
                 margin: Some(RectOffset::new(2., 2., 2., 2.)),
@@ -464,6 +478,13 @@ impl Skin {
                 color_hovered: Color::from_rgba(34, 153, 34, 68),
                 color_selected: Color::from_rgba(34, 34, 255, 255),
                 color_selected_hovered: Color::from_rgba(55, 55, 55, 68),
+                ..Style::default(default_font.clone())
+            },
+            progress_bar_style: Style {
+                margin: Some(RectOffset::new(2., 2., 2., 2.)),
+                color: Color::from_rgba(204, 204, 204, 235),
+                color_hovered: Color::from_rgba(170, 170, 170, 235),
+                text_color: Color::from_rgba(0, 0, 0, 255),
                 ..Style::default(default_font.clone())
             },
 

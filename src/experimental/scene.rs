@@ -4,16 +4,14 @@ use crate::camera::Camera2D;
 
 pub use macroquad_macro::CapabilityTrait;
 
+mod arena;
+
 #[rustfmt::skip]
 pub trait Node {
     fn ready(_node: RefMut<Self>) where Self: Sized {}
     fn update(_node: RefMut<Self>) where Self: Sized  {}
     fn fixed_update(_node: RefMut<Self>) where Self: Sized  {}
     fn draw(_node: RefMut<Self>) where Self: Sized  {}
-}
-
-trait NodeTyped<T> {
-    fn self_node(&self) -> &T;
 }
 
 trait NodeAny: Any + Node {
@@ -66,7 +64,7 @@ impl<T: 'static> Clone for Handle<T> {
 impl<T: 'static> Copy for Handle<T> {}
 
 impl<T> Handle<T> {
-    pub fn null() -> Handle<T> {
+    pub const fn null() -> Handle<T> {
         Handle {
             id: None,
             _marker: PhantomData,
@@ -77,7 +75,7 @@ impl<T> Handle<T> {
         HandleUntyped(self.id.unwrap())
     }
 
-    pub fn as_trait<T1: ?Sized>(&self) {}
+    pub const fn as_trait<T1: ?Sized>(&self) {}
 }
 
 pub(crate) struct Lens<T> {
@@ -129,7 +127,7 @@ pub struct RefMut<T: 'static> {
 }
 
 impl<T: 'static> RefMut<T> {
-    pub fn handle(&self) -> Handle<T> {
+    pub const fn handle(&self) -> Handle<T> {
         Handle {
             id: self.handle.id,
             _marker: PhantomData,
@@ -192,7 +190,7 @@ pub struct RefMutAny<'a> {
 }
 
 impl<'a> RefMutAny<'a> {
-    pub fn handle<T>(&self) -> Handle<T> {
+    pub const fn handle<T>(&self) -> Handle<T> {
         Handle {
             id: Some(self.handle.0),
             _marker: PhantomData,
@@ -287,46 +285,28 @@ impl Cell {
             capabilities: vec![],
             used,
             permanent: false,
-            ready: unsafe {
-                std::mem::transmute(&(Node::ready as fn(RefMut<T>)) as *const fn(RefMut<T>))
-            },
-            update: unsafe {
-                std::mem::transmute(&(Node::update as fn(RefMut<T>)) as *const fn(RefMut<T>))
-            },
-            fixed_update: unsafe {
-                std::mem::transmute(&(Node::fixed_update as fn(RefMut<T>)) as *const fn(RefMut<T>))
-            },
-            draw: unsafe {
-                std::mem::transmute(&(Node::draw as fn(RefMut<T>)) as *const fn(RefMut<T>))
-            },
-            virtual_drop: unsafe {
-                std::mem::transmute(&(virtual_drop::<T> as fn(*mut ())) as *const fn(*mut ()))
-            },
-            data_len: std::mem::size_of::<T>(),
+            ready: (&(Node::ready as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast(),
+            update: (&(Node::update as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast(),
+            fixed_update: (&(Node::fixed_update as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast(),
+            draw: (&(Node::draw as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast(),
+            virtual_drop: &(virtual_drop::<T> as fn(*mut ())) as *const fn(*mut ()),
+            data_len: size_of::<T>(),
             initialized: false,
         }
     }
 
     fn update<T: Node + 'static>(&mut self, data: T) {
-        assert!(std::mem::size_of::<T>() <= self.data_len);
+        assert!(size_of::<T>() <= self.data_len);
 
         let trait_obj = &data as &dyn NodeAny;
         let (_, vtable) = unsafe { std::mem::transmute::<_, (*mut (), *mut ())>(trait_obj) };
 
         self.vtable = vtable;
-        self.ready =
-            unsafe { std::mem::transmute(&(Node::ready as fn(RefMut<T>)) as *const fn(RefMut<T>)) };
-        self.update = unsafe {
-            std::mem::transmute(&(Node::update as fn(RefMut<T>)) as *const fn(RefMut<T>))
-        };
-        self.fixed_update = unsafe {
-            std::mem::transmute(&(Node::fixed_update as fn(RefMut<T>)) as *const fn(RefMut<T>))
-        };
-        self.draw =
-            unsafe { std::mem::transmute(&(Node::draw as fn(RefMut<T>)) as *const fn(RefMut<T>)) };
-        self.virtual_drop = unsafe {
-            std::mem::transmute(&(virtual_drop::<T> as fn(*mut ())) as *const fn(*mut ()))
-        };
+        self.ready = (&(Node::ready as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast();
+        self.update = (&(Node::update as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast();
+        self.fixed_update = (&(Node::fixed_update as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast();
+        self.draw = (&(Node::draw as fn(RefMut<T>)) as *const fn(RefMut<T>)).cast();
+        self.virtual_drop = &(virtual_drop::<T> as fn(*mut ())) as *const fn(*mut ());
 
         unsafe {
             std::ptr::copy_nonoverlapping::<T>(&data as *const _ as *mut _, self.data as *mut _, 1);
@@ -345,7 +325,7 @@ struct Scene {
     dense: Vec<Id>,
     dense_ongoing: Vec<Result<Id, Id>>,
     nodes: Vec<Option<Cell>>,
-    arena: bumpalo::Bump,
+    arena: arena::Arena,
     camera: [Option<Camera2D>; 4],
     camera_pos: crate::Vec2,
 
@@ -363,7 +343,7 @@ impl Scene {
             dense: vec![],
             dense_ongoing: vec![],
             nodes: Vec::new(),
-            arena: bumpalo::Bump::new(),
+            arena: arena::Arena::new(),
             free_nodes: Vec::new(),
             camera: [Some(Camera2D::default()), None, None, None],
             camera_pos: crate::vec2(0., 0.),
@@ -428,10 +408,7 @@ impl Scene {
     }
 
     pub fn get<T>(&mut self, handle: Handle<T>) -> Option<RefMut<T>> {
-        if handle.id.is_none() {
-            return None;
-        }
-        let ref_mut_any = self.get_any(HandleUntyped(handle.id.unwrap()))?;
+        let ref_mut_any = self.get_any(HandleUntyped(handle.id?))?;
         Some(ref_mut_any.to_typed())
     }
 
@@ -448,7 +425,7 @@ impl Scene {
         if let Some(i) = self
             .free_nodes
             .iter()
-            .position(|free_node| free_node.data_len >= std::mem::size_of::<T>())
+            .position(|free_node| free_node.data_len >= size_of::<T>())
         {
             let mut free_node = self.free_nodes.remove(i);
 
@@ -461,15 +438,22 @@ impl Scene {
             let trait_obj = &data as &dyn NodeAny;
             let (_, vtable) = unsafe { std::mem::transmute::<_, (*mut (), *mut ())>(trait_obj) };
 
-            let data = self.arena.alloc(data) as *mut _ as *mut _;
-            let used = self.arena.alloc(false) as *mut _ as *mut _;
+            let ptr = self.arena.alloc(size_of::<T>()) as *mut _ as *mut T;
+            unsafe {
+                std::ptr::write(ptr, data);
+            }
+            let ptr = ptr as *mut ();
+            let used = self.arena.alloc(1) as *mut _ as *mut bool;
+            unsafe {
+                std::ptr::write(used, false);
+            }
+            let used = used as *mut _ as *mut bool;
 
             id = Id {
                 id: self.nodes.len(),
                 generation: 0,
             };
-            self.nodes
-                .push(Some(Cell::new::<T>(id, data, vtable, used)));
+            self.nodes.push(Some(Cell::new::<T>(id, ptr, vtable, used)));
         }
 
         self.dense.push(id);
@@ -612,11 +596,11 @@ impl Iterator for MagicVecIterator {
 static mut SCENE: Option<Scene> = None;
 
 unsafe fn get_scene() -> &'static mut Scene {
-    SCENE.get_or_insert(Scene::new())
+    SCENE.get_or_insert_with(|| Scene::new())
 }
 
 pub(crate) fn allocated_memory() -> usize {
-    unsafe { get_scene() }.arena.allocated_bytes()
+    unsafe { get_scene().arena.offset() }
 }
 
 pub fn clear() {
@@ -695,6 +679,6 @@ pub(crate) fn in_fixed_update() -> bool {
     unsafe { get_scene() }.in_fixed_update
 }
 
-pub(crate) fn fixed_frame_time() -> f32 {
+pub(crate) const fn fixed_frame_time() -> f32 {
     CONST_FPS as _
 }

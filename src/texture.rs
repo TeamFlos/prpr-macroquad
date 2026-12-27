@@ -1,16 +1,75 @@
 //! Loading and rendering textures. Also render textures, per-pixel image manipulations.
 
 use crate::{
-    color::Color,
-    file::{load_file, FileError},
-    get_context, get_quad_context,
-    math::Rect,
+    color::Color, file::load_file, get_context, get_quad_context, math::Rect,
+    text::atlas::SpriteKey, Error,
 };
 
+pub use crate::quad_gl::FilterMode;
 use crate::quad_gl::{DrawMode, Vertex};
 use glam::{vec2, Vec2};
+use slotmap::{TextureIdSlotMap, TextureSlotId};
+use std::sync::Arc;
 
-pub use crate::quad_gl::FilterMode;
+mod slotmap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextureSlotGuarded(pub TextureSlotId);
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TextureHandle {
+    // texture that belongs to macroquad and follows normal garbage collection rules
+    Managed(Arc<TextureSlotGuarded>),
+    ManagedWeak(TextureSlotId),
+    // raw miniquad texture, there are no guarantees that this texture is not yet deleted
+    Unmanaged(miniquad::TextureId),
+}
+
+pub(crate) struct TexturesContext {
+    textures: TextureIdSlotMap,
+    removed: Vec<TextureSlotId>,
+    removed_render_passes: Vec<miniquad::RenderPass>,
+}
+impl TexturesContext {
+    pub fn new() -> TexturesContext {
+        TexturesContext {
+            textures: TextureIdSlotMap::new(),
+            removed: Vec::with_capacity(200),
+            removed_render_passes: Vec::with_capacity(10),
+        }
+    }
+    fn schedule_removed(&mut self, texture: TextureSlotId) {
+        self.removed.push(texture);
+    }
+    fn schedule_render_pass_removed(&mut self, pass: miniquad::RenderPass) {
+        self.removed_render_passes.push(pass);
+    }
+    fn store_texture(&mut self, texture: miniquad::TextureId) -> TextureHandle {
+        TextureHandle::Managed(Arc::new(TextureSlotGuarded(self.textures.insert(texture))))
+    }
+    pub fn texture(&self, texture: TextureSlotId) -> Option<miniquad::TextureId> {
+        self.textures.get(texture)
+    }
+    // fn remove(&mut self, texture: TextureSlotId) {
+    //     self.textures.remove(texture);
+    // }
+    pub const fn len(&self) -> usize {
+        self.textures.len()
+    }
+    pub fn garbage_collect(&mut self, ctx: &mut miniquad::Context) {
+        // Delete RenderPasses first, then textures (safer for attachments/FBOs)
+        for pass in self.removed_render_passes.drain(0..) {
+            ctx.delete_render_pass(pass);
+        }
+
+        for texture in self.removed.drain(0..) {
+            if let Some(texture) = self.textures.get(texture) {
+                ctx.delete_texture(texture);
+            }
+            self.textures.remove(texture);
+        }
+    }
+}
 
 /// Image, data stored in CPU memory
 #[derive(Clone)]
@@ -37,7 +96,7 @@ impl Image {
     /// # use macroquad::prelude::*;
     /// let image = Image::empty();
     /// ```
-    pub fn empty() -> Image {
+    pub const fn empty() -> Image {
         Image {
             width: 0,
             height: 0,
@@ -59,25 +118,24 @@ impl Image {
     ///     Some(ImageFormat::Png),
     ///     );
     /// ```
-    pub fn from_file_with_format(bytes: &[u8], format: Option<image::ImageFormat>) -> Image {
+    pub fn from_file_with_format(
+        bytes: &[u8],
+        format: Option<image::ImageFormat>,
+    ) -> Result<Image, Error> {
         let img = if let Some(fmt) = format {
-            image::load_from_memory_with_format(bytes, fmt)
-                .unwrap_or_else(|e| panic!("{}", e))
-                .to_rgba8()
+            image::load_from_memory_with_format(bytes, fmt)?.to_rgba8()
         } else {
-            image::load_from_memory(bytes)
-                .unwrap_or_else(|e| panic!("{}", e))
-                .to_rgba8()
+            image::load_from_memory(bytes)?.to_rgba8()
         };
         let width = img.width() as u16;
         let height = img.height() as u16;
         let bytes = img.into_raw();
 
-        Image {
+        Ok(Image {
             width,
             height,
             bytes,
-        }
+        })
     }
 
     /// Creates an Image filled with the provided [Color].
@@ -109,18 +167,19 @@ impl Image {
     }
 
     /// Returns the width of this image.
-    pub fn width(&self) -> usize {
+    pub const fn width(&self) -> usize {
         self.width as usize
     }
 
     /// Returns the height of this image.
-    pub fn height(&self) -> usize {
+    pub const fn height(&self) -> usize {
         self.height as usize
     }
 
     /// Returns this image's data as a slice of 4-byte arrays.
     pub fn get_image_data(&self) -> &[[u8; 4]] {
         use std::slice;
+        assert!(self.width as usize * self.height as usize * 4 == self.bytes.len());
 
         unsafe {
             slice::from_raw_parts(
@@ -133,6 +192,7 @@ impl Image {
     /// Returns this image's data as a mutable slice of 4-byte arrays.
     pub fn get_image_data_mut(&mut self) -> &mut [[u8; 4]] {
         use std::slice;
+        assert!(self.width as usize * self.height as usize * 4 == self.bytes.len());
 
         unsafe {
             slice::from_raw_parts_mut(
@@ -144,6 +204,9 @@ impl Image {
 
     /// Modifies a pixel [Color] in this image.
     pub fn set_pixel(&mut self, x: u32, y: u32, color: Color) {
+        assert!(x < self.width as u32);
+        assert!(y < self.height as u32);
+
         let width = self.width;
 
         self.get_image_data_mut()[(y * width as u32 + x) as usize] = color.into();
@@ -179,7 +242,79 @@ impl Image {
         }
     }
 
+    /// Blends this image with another image (of identical dimensions)
+    /// Inspired by  OpenCV saturated blending
+    pub fn blend(&mut self, other: &Image) {
+        assert!(
+            self.width as usize * self.height as usize
+                == other.width as usize * other.height as usize
+        );
+
+        for i in 0..self.bytes.len() / 4 {
+            let c1: Color = Color {
+                r: self.bytes[i * 4] as f32 / 255.,
+                g: self.bytes[i * 4 + 1] as f32 / 255.,
+                b: self.bytes[i * 4 + 2] as f32 / 255.,
+                a: self.bytes[i * 4 + 3] as f32 / 255.,
+            };
+            let c2: Color = Color {
+                r: other.bytes[i * 4] as f32 / 255.,
+                g: other.bytes[i * 4 + 1] as f32 / 255.,
+                b: other.bytes[i * 4 + 2] as f32 / 255.,
+                a: other.bytes[i * 4 + 3] as f32 / 255.,
+            };
+            let new_color: Color = Color {
+                r: f32::min(c1.r * c1.a + c2.r * c2.a, 1.),
+                g: f32::min(c1.g * c1.a + c2.g * c2.a, 1.),
+                b: f32::min(c1.b * c1.a + c2.b * c2.a, 1.),
+                a: f32::max(c1.a, c2.a) + (1. - f32::max(c1.a, c2.a)) * f32::min(c1.a, c2.a),
+            };
+            self.bytes[i * 4] = (new_color.r * 255.) as u8;
+            self.bytes[i * 4 + 1] = (new_color.g * 255.) as u8;
+            self.bytes[i * 4 + 2] = (new_color.b * 255.) as u8;
+            self.bytes[i * 4 + 3] = (new_color.a * 255.) as u8;
+        }
+    }
+
+    /// Overlays an image on top of this one.
+    /// Slightly different from blending two images,
+    /// overlaying a completely transparent image has no effect
+    /// on the original image, though blending them would.
+    pub fn overlay(&mut self, other: &Image) {
+        assert!(
+            self.width as usize * self.height as usize
+                == other.width as usize * other.height as usize
+        );
+
+        for i in 0..self.bytes.len() / 4 {
+            let c1: Color = Color {
+                r: self.bytes[i * 4] as f32 / 255.,
+                g: self.bytes[i * 4 + 1] as f32 / 255.,
+                b: self.bytes[i * 4 + 2] as f32 / 255.,
+                a: self.bytes[i * 4 + 3] as f32 / 255.,
+            };
+            let c2: Color = Color {
+                r: other.bytes[i * 4] as f32 / 255.,
+                g: other.bytes[i * 4 + 1] as f32 / 255.,
+                b: other.bytes[i * 4 + 2] as f32 / 255.,
+                a: other.bytes[i * 4 + 3] as f32 / 255.,
+            };
+            let new_color: Color = Color {
+                r: f32::min(c1.r * (1. - c2.a) + c2.r * c2.a, 1.),
+                g: f32::min(c1.g * (1. - c2.a) + c2.g * c2.a, 1.),
+                b: f32::min(c1.b * (1. - c2.a) + c2.b * c2.a, 1.),
+                a: f32::min(c1.a + c2.a, 1.),
+            };
+
+            self.bytes[i * 4] = (new_color.r * 255.) as u8;
+            self.bytes[i * 4 + 1] = (new_color.g * 255.) as u8;
+            self.bytes[i * 4 + 2] = (new_color.b * 255.) as u8;
+            self.bytes[i * 4 + 3] = (new_color.a * 255.) as u8;
+        }
+    }
+
     /// Saves this image as a PNG file.
+    /// This method is not supported on web and will panic.
     pub fn export_png(&self, path: &str) {
         let mut bytes = vec![0; self.width as usize * self.height as usize * 4];
 
@@ -203,50 +338,137 @@ impl Image {
 }
 
 /// Loads an [Image] from a file into CPU memory.
-pub async fn load_image(path: &str) -> Result<Image, FileError> {
+pub async fn load_image(path: &str) -> Result<Image, Error> {
     let bytes = load_file(path).await?;
 
-    Ok(Image::from_file_with_format(&bytes, None))
+    Image::from_file_with_format(&bytes, None)
 }
 
 /// Loads a [Texture2D] from a file into GPU memory.
-pub async fn load_texture(path: &str) -> Result<Texture2D, FileError> {
+pub async fn load_texture(path: &str) -> Result<Texture2D, Error> {
     let bytes = load_file(path).await?;
 
     Ok(Texture2D::from_file_with_format(&bytes[..], None))
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RenderTarget {
-    pub texture: Texture2D,
-    pub render_pass: miniquad::RenderPass,
+#[derive(Debug, Clone)]
+pub struct RenderPass {
+    pub color_texture: Texture2D,
+    pub depth_texture: Option<Texture2D>,
+    pub render_pass: Arc<miniquad::RenderPass>,
 }
 
-impl RenderTarget {
-    pub fn delete(&self) {
-        self.texture.delete();
+#[derive(Debug, Clone)]
+pub struct RenderTargetParams {
+    /// 1 means no multi sampling.
+    /// Note that sample_count > 1 is not supported on GL2, GLES2 and WebGL1
+    pub sample_count: i32,
 
-        let context = get_quad_context();
-        self.render_pass.delete(context);
+    /// depth: true creates a depth render target attachment and allows
+    /// such a render target being used for a depth-testing cameras
+    pub depth: bool,
+}
+impl Default for RenderTargetParams {
+    fn default() -> RenderTargetParams {
+        RenderTargetParams {
+            sample_count: 1,
+            depth: false,
+        }
     }
 }
 
-pub fn render_target(width: u32, height: u32) -> RenderTarget {
-    let context = get_quad_context();
+impl RenderPass {
+    /// Returns the miniquad handle for this render pass.
+    pub fn raw_miniquad_id(&self) -> miniquad::RenderPass {
+        *self.render_pass
+    }
+}
 
-    let texture = miniquad::Texture::new_render_texture(
-        context,
-        miniquad::TextureParams {
-            width,
-            height,
+impl Drop for RenderPass {
+    fn drop(&mut self) {
+        // Safety: if strong_count < 2, this is the last strong ref.
+        // No new strong references can be created after this point.
+        if Arc::strong_count(&self.render_pass) < 2 {
+            let ctx = get_context();
+            ctx.textures.schedule_render_pass_removed(*self.render_pass);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderTarget {
+    pub texture: Texture2D,
+    pub render_pass: RenderPass,
+}
+
+/// A shortcut to create a render target with sample_count: 1 and no depth buffer
+pub fn render_target(width: u32, height: u32) -> RenderTarget {
+    render_target_ex(width, height, RenderTargetParams::default())
+}
+
+/// A shortcut to create a render target with no depth buffer and `sample_count: 4`
+pub fn render_target_msaa(width: u32, height: u32) -> RenderTarget {
+    render_target_ex(
+        width,
+        height,
+        RenderTargetParams {
+            sample_count: 4,
             ..Default::default()
         },
-    );
+    )
+}
 
-    let render_pass = miniquad::RenderPass::new(context, texture, None);
+pub fn render_target_ex(width: u32, height: u32, params: RenderTargetParams) -> RenderTarget {
+    let context = get_context();
 
-    let texture = Texture2D::from_miniquad_texture(texture);
+    let color_texture = get_quad_context().new_render_texture(miniquad::TextureParams {
+        width,
+        height,
+        sample_count: params.sample_count,
+        ..Default::default()
+    });
+    let depth_texture = if params.depth {
+        Some(
+            get_quad_context().new_render_texture(miniquad::TextureParams {
+                width,
+                height,
+                format: miniquad::TextureFormat::Depth,
+                sample_count: params.sample_count,
+                ..Default::default()
+            }),
+        )
+    } else {
+        None
+    };
+    let render_pass;
+    let texture;
+    if params.sample_count > 1 {
+        let color_resolve_texture =
+            get_quad_context().new_render_texture(miniquad::TextureParams {
+                width,
+                height,
+                ..Default::default()
+            });
+        render_pass = get_quad_context().new_render_pass_mrt(
+            &[color_texture],
+            Some(&[color_resolve_texture]),
+            depth_texture,
+        );
+        texture = color_resolve_texture;
+    } else {
+        render_pass = get_quad_context().new_render_pass_mrt(&[color_texture], None, depth_texture);
+        texture = color_texture;
+    }
 
+    let texture = Texture2D {
+        texture: context.textures.store_texture(texture),
+    };
+
+    let render_pass = RenderPass {
+        color_texture: texture.clone(),
+        depth_texture: None,
+        render_pass: Arc::new(render_pass),
+    };
     RenderTarget {
         texture,
         render_pass,
@@ -292,18 +514,20 @@ impl Default for DrawTextureParams {
     }
 }
 
-pub fn draw_texture(texture: Texture2D, x: f32, y: f32, color: Color) {
+pub fn draw_texture(texture: &Texture2D, x: f32, y: f32, color: Color) {
     draw_texture_ex(texture, x, y, color, Default::default());
 }
 
 pub fn draw_texture_ex(
-    texture: Texture2D,
+    texture: &Texture2D,
     x: f32,
     y: f32,
     color: Color,
     params: DrawTextureParams,
 ) {
     let context = get_context();
+
+    let [mut width, mut height] = texture.size().to_array();
 
     let Rect {
         x: mut sx,
@@ -313,20 +537,26 @@ pub fn draw_texture_ex(
     } = params.source.unwrap_or(Rect {
         x: 0.,
         y: 0.,
-        w: texture.width(),
-        h: texture.height(),
+        w: width,
+        h: height,
     });
 
-    let mut texture = texture;
+    let texture_opt = context
+        .texture_batcher
+        .get(texture)
+        .map(|(batched_texture, uv)| {
+            let [batched_width, batched_height] = batched_texture.size().to_array();
+            sx = ((sx / width) * uv.w + uv.x) * batched_width;
+            sy = ((sy / height) * uv.h + uv.y) * batched_height;
+            sw = (sw / width) * uv.w * batched_width;
+            sh = (sh / height) * uv.h * batched_height;
 
-    if let Some((batched_texture, uv)) = context.texture_batcher.get(texture) {
-        sx = ((sx / texture.width()) * uv.w + uv.x) * batched_texture.width();
-        sy = ((sy / texture.height()) * uv.h + uv.y) * batched_texture.height();
-        sw = (sw / texture.width()) * uv.w * batched_texture.width();
-        sh = (sh / texture.height()) * uv.h * batched_texture.height();
+            width = batched_width;
+            height = batched_height;
 
-        texture = batched_texture;
-    }
+            batched_texture
+        });
+    let texture = texture_opt.as_ref().unwrap_or(texture);
 
     let (mut w, mut h) = match params.dest_size {
         Some(dst) => (dst.x, dst.y),
@@ -335,11 +565,11 @@ pub fn draw_texture_ex(
     let mut x = x;
     let mut y = y;
     if params.flip_x {
-        x = x + w;
+        x += w;
         w = -w;
     }
     if params.flip_y {
-        y = y + h;
+        y += h;
         h = -h;
     }
 
@@ -372,47 +602,16 @@ pub fn draw_texture_ex(
     ];
     #[rustfmt::skip]
     let vertices = [
-        Vertex::new(p[0].x, p[0].y, 0.,  sx      /texture.width(),  sy      /texture.height(), color),
-        Vertex::new(p[1].x, p[1].y, 0., (sx + sw)/texture.width(),  sy      /texture.height(), color),
-        Vertex::new(p[2].x, p[2].y, 0., (sx + sw)/texture.width(), (sy + sh)/texture.height(), color),
-        Vertex::new(p[3].x, p[3].y, 0.,  sx      /texture.width(), (sy + sh)/texture.height(), color),
+        Vertex::new(p[0].x, p[0].y, 0.,  sx      /width,  sy      /height, color),
+        Vertex::new(p[1].x, p[1].y, 0., (sx + sw)/width,  sy      /height, color),
+        Vertex::new(p[2].x, p[2].y, 0., (sx + sw)/width, (sy + sh)/height, color),
+        Vertex::new(p[3].x, p[3].y, 0.,  sx      /width, (sy + sh)/height, color),
     ];
     let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
 
     context.gl.texture(Some(texture));
     context.gl.draw_mode(DrawMode::Triangles);
     context.gl.geometry(&vertices, &indices);
-}
-
-#[deprecated(since = "0.3.0", note = "Use draw_texture_ex instead")]
-pub fn draw_texture_rec(
-    texture: Texture2D,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    sx: f32,
-    sy: f32,
-    sw: f32,
-    sh: f32,
-    color: Color,
-) {
-    draw_texture_ex(
-        texture,
-        x,
-        y,
-        color,
-        DrawTextureParams {
-            dest_size: Some(vec2(w, h)),
-            source: Some(Rect {
-                x: sx,
-                y: sy,
-                w: sw,
-                h: sh,
-            }),
-            ..Default::default()
-        },
-    );
 }
 
 /// Get pixel data from screen buffer and return an Image (screenshot)
@@ -423,14 +622,15 @@ pub fn get_screen_data() -> Image {
 
     let context = get_context();
 
-    let texture = Texture2D::from_miniquad_texture(miniquad::Texture::new_render_texture(
-        get_quad_context(),
-        miniquad::TextureParams {
-            width: context.screen_width as _,
-            height: context.screen_height as _,
-            ..Default::default()
-        },
-    ));
+    let texture_id = get_quad_context().new_render_texture(miniquad::TextureParams {
+        width: context.screen_width as _,
+        height: context.screen_height as _,
+        ..Default::default()
+    });
+
+    let texture = Texture2D {
+        texture: context.textures.store_texture(texture_id),
+    };
 
     texture.grab_screen();
 
@@ -438,12 +638,35 @@ pub fn get_screen_data() -> Image {
 }
 
 /// Texture, data stored in GPU memory
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Texture2D {
-    pub(crate) texture: miniquad::Texture,
+    pub(crate) texture: TextureHandle,
+}
+
+impl Drop for TextureSlotGuarded {
+    fn drop(&mut self) {
+        let ctx = get_context();
+        ctx.textures.schedule_removed(self.0);
+    }
 }
 
 impl Texture2D {
+    pub fn weak_clone(&self) -> Texture2D {
+        match &self.texture {
+            TextureHandle::Unmanaged(id) => Texture2D::unmanaged(*id),
+            TextureHandle::Managed(t) => Texture2D {
+                texture: TextureHandle::ManagedWeak(t.0),
+            },
+            TextureHandle::ManagedWeak(t) => Texture2D {
+                texture: TextureHandle::ManagedWeak(*t),
+            },
+        }
+    }
+    pub(crate) const fn unmanaged(texture: miniquad::TextureId) -> Texture2D {
+        Texture2D {
+            texture: TextureHandle::Unmanaged(texture),
+        }
+    }
     /// Creates an empty Texture2D.
     ///
     /// # Example
@@ -455,20 +678,19 @@ impl Texture2D {
     /// # }
     /// ```
     pub fn empty() -> Texture2D {
-        Texture2D {
-            texture: miniquad::Texture::empty(),
-        }
+        let ctx = get_context();
+
+        Texture2D::unmanaged(ctx.gl.white_texture)
     }
 
     pub fn new_empty(width: u32, height: u32) -> Texture2D {
-        let texture = miniquad::Texture::new_render_texture(
-            get_quad_context(),
-            miniquad::TextureParams {
-                width,
-                height,
-                ..Default::default()
-            },
-        );
+        let texture = get_quad_context().new_render_texture(miniquad::TextureParams {
+            width,
+            height,
+            ..Default::default()
+        });
+        let ctx = get_context();
+        let texture = ctx.textures.store_texture(texture);
 
         Texture2D { texture }
     }
@@ -489,10 +711,7 @@ impl Texture2D {
     ///     );
     /// # }
     /// ```
-    pub fn from_file_with_format<'a>(
-        bytes: &[u8],
-        format: Option<image::ImageFormat>,
-    ) -> Texture2D {
+    pub fn from_file_with_format(bytes: &[u8], format: Option<image::ImageFormat>) -> Texture2D {
         let img = if let Some(fmt) = format {
             image::load_from_memory_with_format(bytes, fmt)
                 .unwrap_or_else(|e| panic!("{}", e))
@@ -516,8 +735,10 @@ impl Texture2D {
 
     /// Creates a Texture2D from a miniquad
     /// [Texture](https://docs.rs/miniquad/0.3.0-alpha/miniquad/graphics/struct.Texture.html)
-    pub fn from_miniquad_texture(texture: miniquad::Texture) -> Texture2D {
-        Texture2D { texture }
+    pub const fn from_miniquad_texture(texture: miniquad::TextureId) -> Texture2D {
+        Texture2D {
+            texture: TextureHandle::Unmanaged(texture),
+        }
     }
 
     /// Creates a Texture2D from a slice of bytes in an R,G,B,A sequence,
@@ -535,24 +756,37 @@ impl Texture2D {
     /// # }
     /// ```
     pub fn from_rgba8(width: u16, height: u16, bytes: &[u8]) -> Texture2D {
+        let texture = get_quad_context().new_texture_from_rgba8(width, height, bytes);
         let ctx = get_context();
-
-        let texture = miniquad::Texture::from_rgba8(get_quad_context(), width, height, bytes);
+        let texture = ctx.textures.store_texture(texture);
         let texture = Texture2D { texture };
+        texture.set_filter(ctx.default_filter_mode);
 
-        ctx.texture_batcher.add_unbatched(texture);
+        ctx.texture_batcher.add_unbatched(&texture);
 
         texture
     }
 
     /// Uploads [Image] data to this texture.
     pub fn update(&self, image: &Image) {
-        assert_eq!(self.texture.width, image.width as u32);
-        assert_eq!(self.texture.height, image.height as u32);
-
         let ctx = get_quad_context();
+        let (width, height) = ctx.texture_size(self.raw_miniquad_id());
 
-        self.texture.update(ctx, &image.bytes);
+        assert_eq!(width, image.width as u32);
+        assert_eq!(height, image.height as u32);
+
+        ctx.texture_update(self.raw_miniquad_id(), &image.bytes);
+    }
+
+    // Updates the texture from an array of bytes.
+    pub fn update_from_bytes(&self, width: u32, height: u32, bytes: &[u8]) {
+        let ctx = get_quad_context();
+        let (texture_width, texture_height) = ctx.texture_size(self.raw_miniquad_id());
+
+        assert_eq!(texture_width, width);
+        assert_eq!(texture_height, height);
+
+        ctx.texture_update(self.raw_miniquad_id(), bytes);
     }
 
     /// Uploads [Image] data to part of this texture.
@@ -566,18 +800,37 @@ impl Texture2D {
     ) {
         let ctx = get_quad_context();
 
-        self.texture
-            .update_texture_part(ctx, x_offset, y_offset, width, height, &image.bytes)
+        ctx.texture_update_part(
+            self.raw_miniquad_id(),
+            x_offset,
+            y_offset,
+            width,
+            height,
+            &image.bytes,
+        );
     }
 
     /// Returns the width of this texture.
     pub fn width(&self) -> f32 {
-        self.texture.width as f32
+        let ctx = get_quad_context();
+        let (width, _) = ctx.texture_size(self.raw_miniquad_id());
+
+        width as f32
     }
 
     /// Returns the height of this texture.
     pub fn height(&self) -> f32 {
-        self.texture.height as f32
+        let ctx = get_quad_context();
+        let (_, height) = ctx.texture_size(self.raw_miniquad_id());
+
+        height as f32
+    }
+
+    pub fn size(&self) -> Vec2 {
+        let ctx = get_quad_context();
+        let (width, height) = ctx.texture_size(self.raw_miniquad_id());
+
+        vec2(width as f32, height as f32)
     }
 
     /// Sets the [FilterMode] of this texture.
@@ -596,29 +849,52 @@ impl Texture2D {
     pub fn set_filter(&self, filter_mode: FilterMode) {
         let ctx = get_quad_context();
 
-        self.texture.set_filter(ctx, filter_mode);
+        ctx.texture_set_filter(
+            self.raw_miniquad_id(),
+            filter_mode,
+            miniquad::MipmapFilterMode::None,
+        );
     }
 
     /// Returns the handle for this texture.
-    pub fn raw_miniquad_texture_handle(&self) -> miniquad::Texture {
-        self.texture
+    pub fn raw_miniquad_id(&self) -> miniquad::TextureId {
+        let ctx = get_context();
+
+        ctx.raw_miniquad_id(&self.texture)
     }
 
     /// Updates this texture from the screen.
+    #[allow(unreachable_patterns)]
     pub fn grab_screen(&self) {
         use miniquad::*;
-
-        let (internal_format, _, _) = self.texture.format.into_gl_params(false);
+        let texture = self.raw_miniquad_id();
+        let ctx = get_quad_context();
+        let params = ctx.texture_params(texture);
+        let raw_id = match unsafe { ctx.texture_raw_id(texture) } {
+            miniquad::RawId::OpenGl(id) => id,
+            _ => unimplemented!(),
+        };
+        let internal_format = match params.format {
+            TextureFormat::RGB8 => miniquad::gl::GL_RGB,
+            TextureFormat::RGBA8 => miniquad::gl::GL_RGBA,
+            TextureFormat::RGBA16F => miniquad::gl::GL_RGBA,
+            TextureFormat::Depth => miniquad::gl::GL_DEPTH_COMPONENT,
+            TextureFormat::Depth32 => miniquad::gl::GL_DEPTH_COMPONENT,
+            #[cfg(target_arch = "wasm32")]
+            TextureFormat::Alpha => miniquad::gl::GL_ALPHA,
+            #[cfg(not(target_arch = "wasm32"))]
+            TextureFormat::Alpha => miniquad::gl::GL_R8,
+        };
         unsafe {
-            gl::glBindTexture(gl::GL_TEXTURE_2D, self.texture.gl_internal_id());
+            gl::glBindTexture(gl::GL_TEXTURE_2D, raw_id);
             gl::glCopyTexImage2D(
                 gl::GL_TEXTURE_2D,
                 0,
                 internal_format,
                 0,
                 0,
-                self.texture.width as _,
-                self.texture.height as _,
+                params.width as _,
+                params.height as _,
                 0,
             );
         }
@@ -628,23 +904,15 @@ impl Texture2D {
     ///
     /// This operation can be expensive.
     pub fn get_texture_data(&self) -> Image {
+        let ctx = get_quad_context();
+        let (width, height) = ctx.texture_size(self.raw_miniquad_id());
         let mut image = Image {
-            width: self.texture.width as _,
-            height: self.texture.height as _,
-            bytes: vec![0; self.texture.width as usize * self.texture.height as usize * 4],
+            width: width as _,
+            height: height as _,
+            bytes: vec![0; width as usize * height as usize * 4],
         };
-
-        self.texture.read_pixels(&mut image.bytes);
-
+        ctx.texture_read_pixels(self.raw_miniquad_id(), &mut image.bytes);
         image
-    }
-
-    /// Unloads texture from GPU memory.
-    ///
-    /// Using a deleted texture could give different results on different
-    /// platforms and is not recommended.
-    pub fn delete(&self) {
-        self.raw_miniquad_texture_handle().delete()
     }
 }
 
@@ -654,22 +922,21 @@ pub(crate) struct Batcher {
 }
 
 impl Batcher {
-    pub fn new(ctx: &mut miniquad::Context) -> Batcher {
+    pub fn new(ctx: &mut dyn miniquad::RenderingBackend) -> Batcher {
         Batcher {
             unbatched: vec![],
             atlas: crate::text::atlas::Atlas::new(ctx, miniquad::FilterMode::Linear),
         }
     }
 
-    pub fn add_unbatched(&mut self, texture: Texture2D) {
-        self.unbatched.push(texture);
+    pub fn add_unbatched(&mut self, texture: &Texture2D) {
+        self.unbatched.push(texture.weak_clone());
     }
 
-    pub fn get(&mut self, texture: Texture2D) -> Option<(Texture2D, Rect)> {
-        let id = texture.raw_miniquad_texture_handle().gl_internal_id();
-        let uv_rect = self.atlas.get_uv_rect(id as _)?;
-
-        Some((self.atlas.texture(), uv_rect))
+    pub fn get(&mut self, texture: &Texture2D) -> Option<(Texture2D, Rect)> {
+        let id = SpriteKey::Texture(texture.raw_miniquad_id());
+        let uv_rect = self.atlas.get_uv_rect(id)?;
+        Some((Texture2D::unmanaged(self.atlas.texture()), uv_rect))
     }
 }
 
@@ -683,11 +950,29 @@ pub fn build_textures_atlas() {
 
     for texture in context.texture_batcher.unbatched.drain(0..) {
         let sprite: Image = texture.get_texture_data();
-        let id = texture.raw_miniquad_texture_handle().gl_internal_id();
+        let id = SpriteKey::Texture(texture.raw_miniquad_id());
 
-        context.texture_batcher.atlas.cache_sprite(id as _, sprite);
+        context.texture_batcher.atlas.cache_sprite(id, sprite);
     }
 
     let texture = context.texture_batcher.atlas.texture();
-    crate::telemetry::log_string(&format!("Atlas: {} {}", texture.width(), texture.height()));
+    let (w, h) = get_quad_context().texture_size(texture);
+    crate::telemetry::log_string(&format!("Atlas: {w} {h}"));
+}
+
+#[doc(hidden)]
+/// Macroquad do not have track of all loaded fonts.
+/// Fonts store their characters as ID's in the atlas.
+/// There fore resetting the atlas will render all fonts unusable.
+pub unsafe fn reset_textures_atlas() {
+    let context = get_context();
+    context.fonts_storage = crate::text::FontsStorage::new(&mut *context.quad_context);
+    context.texture_batcher = Batcher::new(&mut *context.quad_context);
+}
+
+pub fn set_default_filter_mode(filter: FilterMode) {
+    let context = get_context();
+
+    context.default_filter_mode = filter;
+    context.texture_batcher.atlas.set_filter(filter);
 }
