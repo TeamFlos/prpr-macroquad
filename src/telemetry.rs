@@ -1,6 +1,8 @@
 use crate::{get_context, get_quad_context, time::get_time};
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
+
+pub use crate::quad_gl::DrawCounters;
 
 static mut PROFILER: Option<Profiler> = None;
 
@@ -355,6 +357,7 @@ pub struct DrawCallTelemetry {
 pub(crate) fn track_drawcall(
     pipeline: &miniquad::Pipeline,
     bindings: &miniquad::Bindings,
+    indices_start: usize,
     indices_count: usize,
 ) {
     let texture = get_quad_context().new_render_texture(miniquad::TextureParams {
@@ -367,7 +370,7 @@ pub(crate) fn track_drawcall(
     get_quad_context().begin_pass(pass, miniquad::PassAction::clear_color(0.4, 0.8, 0.4, 1.));
     get_quad_context().apply_pipeline(pipeline);
     get_quad_context().apply_bindings(bindings);
-    get_quad_context().draw(0, indices_count as _, 1);
+    get_quad_context().draw(indices_start as _, indices_count as _, 1);
     get_quad_context().end_render_pass();
 
     get_profiler().drawcalls.push(DrawCallTelemetry {
@@ -378,4 +381,34 @@ pub(crate) fn track_drawcall(
 
 pub fn textures_count() -> usize {
     get_context().textures.len()
+}
+
+/// Lightweight counters recorded for the last finished frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameCounters {
+    pub draw: DrawCounters,
+    /// CPU seconds spent in `end_frame` uploading geometry and submitting draws.
+    pub submit_time: f32,
+}
+
+thread_local! {
+    static LAST_COUNTERS: Cell<FrameCounters> = const {
+        Cell::new(FrameCounters {
+            draw: DrawCounters {
+                draw_calls: 0,
+                vertices: 0,
+                indices: 0,
+                passes: 0,
+            },
+            submit_time: 0.,
+        })
+    };
+}
+
+pub fn last_frame_counters() -> FrameCounters {
+    LAST_COUNTERS.with(Cell::get)
+}
+
+pub(crate) fn set_last_frame_counters(counters: FrameCounters) {
+    LAST_COUNTERS.with(|last| last.set(counters));
 }
