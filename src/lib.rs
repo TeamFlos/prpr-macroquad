@@ -55,6 +55,7 @@ pub mod input;
 pub mod material;
 pub mod math;
 pub mod models;
+pub mod retained;
 pub mod shapes;
 pub mod text;
 pub mod texture;
@@ -158,17 +159,27 @@ use glam::{vec2, Mat4, Vec2};
 pub(crate) mod thread_assert {
     static mut THREAD_ID: Option<std::thread::ThreadId> = None;
 
+    thread_local! {
+        static CURRENT_THREAD_ID: std::thread::ThreadId = std::thread::current().id();
+    }
+
     pub fn set_thread_id() {
         unsafe {
             THREAD_ID = Some(std::thread::current().id());
         }
     }
 
+    pub fn is_same_thread() -> bool {
+        let Some(expected) = (unsafe { *std::ptr::addr_of!(THREAD_ID) }) else {
+            return false;
+        };
+        CURRENT_THREAD_ID
+            .try_with(|id| *id == expected)
+            .unwrap_or(false)
+    }
+
     pub fn same_thread() {
         unsafe {
-            thread_local! {
-                static CURRENT_THREAD_ID: std::thread::ThreadId = std::thread::current().id();
-            }
             assert!(THREAD_ID.is_some());
             assert!(THREAD_ID.unwrap() == CURRENT_THREAD_ID.with(|id| *id));
         }
@@ -517,6 +528,17 @@ fn get_quad_context() -> &'static mut dyn miniquad::RenderingBackend {
     }
 
     unsafe { &mut *CONTEXT.as_mut().unwrap().quad_context }
+}
+
+pub(crate) fn try_get_quad_context() -> Option<&'static mut dyn miniquad::RenderingBackend> {
+    if !thread_assert::is_same_thread() {
+        return None;
+    }
+    unsafe {
+        (*std::ptr::addr_of_mut!(CONTEXT))
+            .as_mut()
+            .map(|ctx| &mut *ctx.quad_context)
+    }
 }
 
 struct Stage {
