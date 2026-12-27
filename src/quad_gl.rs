@@ -6,8 +6,6 @@ pub use miniquad::{FilterMode, TextureId as MiniquadTexture, UniformDesc};
 
 use crate::{color::Color, logging::warn, telemetry, texture::Texture2D, tobytes::ToBytes, Error};
 
-use std::collections::BTreeMap;
-
 pub(crate) use crate::models::Vertex;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,6 +16,12 @@ pub enum DrawMode {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlPipeline(usize);
+
+#[derive(Clone)]
+struct MaterialTexture {
+    id: MiniquadTexture,
+    _owner: Texture2D,
+}
 
 struct DrawCall {
     vertices_count: usize,
@@ -34,6 +38,7 @@ struct DrawCall {
     draw_mode: DrawMode,
     pipeline: GlPipeline,
     uniforms: Option<Vec<u8>>,
+    material_textures: Vec<Option<MaterialTexture>>,
     render_pass: Option<RenderPass>,
     capture: bool,
 }
@@ -44,7 +49,6 @@ impl DrawCall {
         model: glam::Mat4,
         draw_mode: DrawMode,
         pipeline: GlPipeline,
-        uniforms: Option<Vec<u8>>,
         render_pass: Option<RenderPass>,
     ) -> DrawCall {
         DrawCall {
@@ -58,7 +62,8 @@ impl DrawCall {
             model,
             draw_mode,
             pipeline,
-            uniforms,
+            uniforms: None,
+            material_textures: Vec::new(),
             render_pass,
             capture: false,
         }
@@ -283,30 +288,27 @@ struct Uniform {
     byte_size: usize,
 }
 
-#[derive(Clone)]
 struct PipelineExt {
     pipeline: miniquad::Pipeline,
+    shader: ShaderId,
     wants_screen_texture: bool,
     uniforms: Vec<Uniform>,
     uniforms_data: Vec<u8>,
-    textures: Vec<String>,
-    textures_data: BTreeMap<String, MiniquadTexture>,
+    texture_names: Vec<String>,
+    texture_bindings: Vec<Option<MaterialTexture>>,
 }
 
 impl PipelineExt {
-    fn set_uniform<T>(&mut self, name: &str, uniform: T) {
-        let uniform_meta = self.uniforms.iter().find(
-            |Uniform {
-                 name: uniform_name, ..
-             }| uniform_name == name,
-        );
-        if uniform_meta.is_none() {
+    fn set_uniform<T>(&mut self, name: &str, uniform: T) -> bool {
+        Self::write_uniform(&self.uniforms, &mut self.uniforms_data, name, uniform)
+    }
+
+    fn write_uniform<T>(uniforms: &[Uniform], data: &mut [u8], name: &str, uniform: T) -> bool {
+        let Some(uniform_meta) = uniforms.iter().find(|u| u.name == name) else {
             warn!("Trying to set non-existing uniform: {}", name);
-            return;
-        }
-        let uniform_meta = uniform_meta.unwrap();
-        let uniform_format = uniform_meta.uniform_type;
-        let uniform_byte_size = uniform_format.size();
+            return false;
+        };
+        let uniform_byte_size = uniform_meta.uniform_type.size();
         let uniform_byte_offset = uniform_meta.byte_offset;
 
         if size_of::<T>() != uniform_byte_size {
@@ -316,19 +318,21 @@ impl PipelineExt {
                 uniform_byte_size,
                 size_of::<T>()
             );
-            return;
+            return false;
         }
         if uniform_byte_size != uniform_meta.byte_size {
             warn!("set_uniform do not support uniform arrays");
-            return;
+            return false;
         }
+        let mut changed = false;
         macro_rules! transmute_uniform {
             ($uniform_size:expr, $byte_offset:expr, $n:expr) => {
                 if $uniform_size == $n {
-                    let data: [u8; $n] = unsafe { std::mem::transmute_copy(&uniform) };
-
-                    for i in 0..$uniform_size {
-                        self.uniforms_data[$byte_offset + i] = data[i];
+                    let bytes: [u8; $n] = unsafe { std::mem::transmute_copy(&uniform) };
+                    let slot = &mut data[$byte_offset..$byte_offset + $n];
+                    if slot != bytes {
+                        slot.copy_from_slice(&bytes);
+                        changed = true;
                     }
                 }
             };
@@ -338,19 +342,14 @@ impl PipelineExt {
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 12);
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 16);
         transmute_uniform!(uniform_byte_size, uniform_byte_offset, 64);
+        changed
     }
 
-    fn set_uniform_array<T: ToBytes>(&mut self, name: &str, uniform: &[T]) {
-        let uniform_meta = self.uniforms.iter().find(
-            |Uniform {
-                 name: uniform_name, ..
-             }| uniform_name == name,
-        );
-        if uniform_meta.is_none() {
+    fn set_uniform_array<T: ToBytes>(&mut self, name: &str, uniform: &[T]) -> bool {
+        let Some(uniform_meta) = self.uniforms.iter().find(|u| u.name == name) else {
             warn!("Trying to set non-existing uniform: {}", name);
-            return;
-        }
-        let uniform_meta = uniform_meta.unwrap();
+            return false;
+        };
         let uniform_byte_size = uniform_meta.byte_size;
         let uniform_byte_offset = uniform_meta.byte_offset;
 
@@ -362,17 +361,22 @@ impl PipelineExt {
                 uniform_byte_size,
                 size_of::<T>()
             );
-            return;
+            return false;
         }
-        for i in 0..uniform_byte_size {
-            self.uniforms_data[uniform_byte_offset + i] = data[i];
+        let slot =
+            &mut self.uniforms_data[uniform_byte_offset..uniform_byte_offset + uniform_byte_size];
+        if *slot == data[..uniform_byte_size] {
+            return false;
         }
+        slot.copy_from_slice(&data[..uniform_byte_size]);
+        true
     }
 }
 
 struct PipelinesStorage {
     pipelines: Vec<Option<PipelineExt>>,
     first_hole: usize,
+    removed: Vec<GlPipeline>,
 }
 
 impl PipelinesStorage {
@@ -409,6 +413,7 @@ impl PipelinesStorage {
         let mut storage = PipelinesStorage {
             pipelines: Default::default(),
             first_hole: 0,
+            removed: Vec::new(),
         };
 
         let triangles_pipeline = storage.make_pipeline(
@@ -528,11 +533,12 @@ impl PipelinesStorage {
 
         self.pipelines[id] = Some(PipelineExt {
             pipeline,
+            shader,
             wants_screen_texture,
             uniforms,
             uniforms_data: vec![0; max_offset],
-            textures,
-            textures_data: BTreeMap::new(),
+            texture_bindings: vec![None; textures.len()],
+            texture_names: textures,
         });
 
         GlPipeline(id)
@@ -552,8 +558,19 @@ impl PipelinesStorage {
     }
 
     fn delete_pipeline(&mut self, pip: GlPipeline) {
-        self.pipelines[pip.0] = None;
-        self.first_hole = self.first_hole.min(pip.0);
+        if pip.0 > Self::LINES_DEPTH_PIPELINE.0 {
+            self.removed.push(pip);
+        }
+    }
+
+    fn garbage_collect(&mut self, ctx: &mut dyn RenderingBackend) {
+        for pip in self.removed.drain(..) {
+            if let Some(pipeline) = self.pipelines[pip.0].take() {
+                ctx.delete_pipeline(pipeline.pipeline);
+                ctx.delete_shader(pipeline.shader);
+                self.first_hole = self.first_hole.min(pip.0);
+            }
+        }
     }
 }
 
@@ -669,7 +686,12 @@ impl QuadGl {
 
     /// Reset only draw calls state
     pub fn clear_draw_calls(&mut self) {
+        for dc in &mut self.draw_calls[..self.draw_calls_count] {
+            dc.material_textures.clear();
+        }
         self.draw_calls_count = 0;
+        self.batch_index_buffer.clear();
+        self.batch_vertex_buffer.clear();
     }
 
     /// Reset internal state to known default
@@ -678,7 +700,7 @@ impl QuadGl {
         self.state.texture = None;
         self.state.model_stack = vec![glam::Mat4::IDENTITY];
 
-        self.draw_calls_count = 0;
+        self.clear_draw_calls();
     }
 
     pub fn draw(&mut self, ctx: &mut dyn miniquad::RenderingBackend, projection: glam::Mat4) {
@@ -766,15 +788,12 @@ impl QuadGl {
                 .snapshotter
                 .screen_texture
                 .unwrap_or(white_texture);
-            bindings
-                .images
-                .resize(2 + pipeline.textures.len(), white_texture);
-
-            for (pos, name) in pipeline.textures.iter().enumerate() {
-                if let Some(texture) = pipeline.textures_data.get(name).copied() {
-                    bindings.images[2 + pos] = texture;
-                }
-            }
+            bindings.images.truncate(2);
+            bindings.images.extend(
+                dc.material_textures
+                    .iter()
+                    .map(|t| t.as_ref().map_or(white_texture, |t| t.id)),
+            );
 
             ctx.apply_pipeline(&pipeline.pipeline);
             if let Some((x, y, w, h)) = dc.viewport {
@@ -789,18 +808,11 @@ impl QuadGl {
             }
             ctx.apply_bindings(bindings);
 
-            if let Some(ref uniforms) = dc.uniforms {
-                for i in 0..uniforms.len() {
-                    pipeline.uniforms_data[i] = uniforms[i];
-                }
-            }
-            pipeline.set_uniform("Projection", projection);
-            pipeline.set_uniform("Model", dc.model);
-            pipeline.set_uniform("_Time", time);
-            ctx.apply_uniforms_from_bytes(
-                pipeline.uniforms_data.as_ptr(),
-                pipeline.uniforms_data.len(),
-            );
+            let uniforms = dc.uniforms.as_mut().unwrap_or(&mut pipeline.uniforms_data);
+            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Projection", projection);
+            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "Model", dc.model);
+            PipelineExt::write_uniform(&pipeline.uniforms, uniforms, "_Time", time);
+            ctx.apply_uniforms_from_bytes(uniforms.as_ptr(), uniforms.len());
             ctx.draw(0, dc.indices_count as i32, 1);
 
             if dc.capture {
@@ -817,9 +829,8 @@ impl QuadGl {
             ctx.end_render_pass();
         }
 
-        self.draw_calls_count = 0;
-        self.batch_index_buffer.clear();
-        self.batch_vertex_buffer.clear();
+        self.clear_draw_calls();
+        self.pipelines.garbage_collect(ctx);
     }
 
     pub(crate) fn capture(&mut self, capture: bool) {
@@ -887,11 +898,6 @@ impl QuadGl {
     }
 
     pub fn pipeline(&mut self, pipeline: Option<GlPipeline>) {
-        if self.state.pipeline == pipeline {
-            return;
-        }
-
-        self.state.break_batching = true;
         self.state.pipeline = pipeline;
     }
 
@@ -932,37 +938,37 @@ impl QuadGl {
                 || draw_call.capture != self.state.capture
                 || self.state.break_batching
         }) {
-            let uniforms = self.state.pipeline.map_or(None, |pipeline| {
-                Some(
-                    self.pipelines
-                        .get_quad_pipeline_mut(pipeline)
-                        .uniforms_data
-                        .clone(),
-                )
-            });
-
             if self.draw_calls_count >= self.draw_calls.len() {
                 self.draw_calls.push(DrawCall::new(
                     self.state.texture,
                     self.state.model(),
                     self.state.draw_mode,
                     pip,
-                    uniforms.clone(),
                     self.state.render_pass,
                 ));
             }
-            self.draw_calls[self.draw_calls_count].texture = self.state.texture;
-            self.draw_calls[self.draw_calls_count].uniforms = uniforms;
-            self.draw_calls[self.draw_calls_count].vertices_count = 0;
-            self.draw_calls[self.draw_calls_count].indices_count = 0;
-            self.draw_calls[self.draw_calls_count].clip = self.state.clip;
-            self.draw_calls[self.draw_calls_count].viewport = self.state.viewport;
-            self.draw_calls[self.draw_calls_count].model = self.state.model();
-            self.draw_calls[self.draw_calls_count].pipeline = pip;
-            self.draw_calls[self.draw_calls_count].render_pass = self.state.render_pass;
-            self.draw_calls[self.draw_calls_count].capture = self.state.capture;
-            self.draw_calls[self.draw_calls_count].indices_start = self.batch_index_buffer.len();
-            self.draw_calls[self.draw_calls_count].vertices_start = self.batch_vertex_buffer.len();
+            let dc = &mut self.draw_calls[self.draw_calls_count];
+            if self.state.pipeline.is_some() {
+                let pipeline = self.pipelines.get_quad_pipeline_mut(pip);
+                dc.uniforms
+                    .get_or_insert_with(Vec::new)
+                    .clone_from(&pipeline.uniforms_data);
+                dc.material_textures.clone_from(&pipeline.texture_bindings);
+            } else {
+                dc.uniforms = None;
+                dc.material_textures.clear();
+            }
+            dc.texture = self.state.texture;
+            dc.vertices_count = 0;
+            dc.indices_count = 0;
+            dc.clip = self.state.clip;
+            dc.viewport = self.state.viewport;
+            dc.model = self.state.model();
+            dc.pipeline = pip;
+            dc.render_pass = self.state.render_pass;
+            dc.capture = self.state.capture;
+            dc.indices_start = self.batch_index_buffer.len();
+            dc.vertices_start = self.batch_vertex_buffer.len();
 
             self.draw_calls_count += 1;
             self.state.break_batching = false;
@@ -975,20 +981,23 @@ impl QuadGl {
 
         dc.vertices_count += vertices.len();
         dc.indices_count += indices.len();
-
-        dc.texture = self.state.texture;
     }
 
     pub fn delete_pipeline(&mut self, pipeline: GlPipeline) {
+        if self.state.pipeline == Some(pipeline) {
+            self.pipeline(None);
+        }
         self.pipelines.delete_pipeline(pipeline);
     }
 
     pub fn set_uniform<T>(&mut self, pipeline: GlPipeline, name: &str, uniform: T) {
-        self.state.break_batching = true;
-
-        self.pipelines
+        if self
+            .pipelines
             .get_quad_pipeline_mut(pipeline)
-            .set_uniform(name, uniform);
+            .set_uniform(name, uniform)
+        {
+            self.state.break_batching = true;
+        }
     }
     pub fn set_uniform_array<T: ToBytes>(
         &mut self,
@@ -996,30 +1005,50 @@ impl QuadGl {
         name: &str,
         uniform: &[T],
     ) {
-        self.state.break_batching = true;
-
-        self.pipelines
+        if self
+            .pipelines
             .get_quad_pipeline_mut(pipeline)
-            .set_uniform_array(name, uniform);
+            .set_uniform_array(name, uniform)
+        {
+            self.state.break_batching = true;
+        }
     }
 
     pub fn set_texture(&mut self, pipeline: GlPipeline, name: &str, texture: Texture2D) {
+        let id = texture.raw_miniquad_id();
+        self.set_texture_with_id(pipeline, name, texture, id);
+    }
+
+    pub(crate) fn set_texture_with_id(
+        &mut self,
+        pipeline: GlPipeline,
+        name: &str,
+        texture: Texture2D,
+        id: MiniquadTexture,
+    ) {
         let pipeline = self.pipelines.get_quad_pipeline_mut(pipeline);
-        pipeline
-            .textures
+        let texture = MaterialTexture {
+            id,
+            _owner: texture,
+        };
+        let mut found = false;
+        let mut changed = false;
+        for (slot_name, slot) in pipeline
+            .texture_names
             .iter()
-            .find(|x| *x == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "can't find texture with name '{}', there is only this names: {:?}",
-                    name, pipeline.textures
-                )
-            });
-        let quad_texture = texture.raw_miniquad_id();
-        *pipeline
-            .textures_data
-            .entry(name.to_owned())
-            .or_insert(quad_texture) = quad_texture;
+            .zip(&mut pipeline.texture_bindings)
+        {
+            if slot_name == name {
+                changed |= slot.as_ref().map_or(true, |bound| bound.id != texture.id);
+                *slot = Some(texture.clone());
+                found = true;
+            }
+        }
+        if !found {
+            warn!("Trying to set non-existing texture: {}", name);
+            return;
+        }
+        self.state.break_batching |= changed;
     }
 
     pub(crate) fn update_drawcall_capacity(
@@ -1030,7 +1059,7 @@ impl QuadGl {
     ) {
         self.max_vertices = max_vertices;
         self.max_indices = max_indices;
-        self.draw_calls_count = 0;
+        self.clear_draw_calls();
 
         for draw_call in &mut self.draw_calls {
             draw_call.indices_start = 0;
