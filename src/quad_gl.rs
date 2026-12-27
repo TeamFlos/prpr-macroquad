@@ -491,7 +491,11 @@ impl PipelinesStorage {
             params,
         );
 
-        while self.pipelines.get(self.first_hole).map_or(false, |it| it.is_some()) {
+        while self
+            .pipelines
+            .get(self.first_hole)
+            .map_or(false, |it| it.is_some())
+        {
             self.first_hole += 1;
         }
         if self.first_hole == self.pipelines.len() {
