@@ -32,6 +32,7 @@ struct DrawCall {
     clip: Option<(i32, i32, i32, i32)>,
     viewport: Option<(i32, i32, i32, i32)>,
     texture: Option<miniquad::TextureId>,
+    slot_textures: Vec<Option<miniquad::TextureId>>,
 
     model: glam::Mat4,
 
@@ -59,6 +60,7 @@ impl DrawCall {
             viewport: None,
             clip: None,
             texture,
+            slot_textures: Vec::new(),
             model,
             draw_mode,
             pipeline,
@@ -296,6 +298,7 @@ struct PipelineExt {
     uniforms_data: Vec<u8>,
     texture_names: Vec<String>,
     texture_bindings: Vec<Option<MaterialTexture>>,
+    texture_slots: usize,
 }
 
 impl PipelineExt {
@@ -544,6 +547,7 @@ impl PipelinesStorage {
             uniforms_data: vec![0; max_offset],
             texture_bindings: vec![None; textures.len()],
             texture_names: textures,
+            texture_slots: 1,
         });
 
         GlPipeline(id)
@@ -606,6 +610,7 @@ pub struct QuadGl {
     images: Vec<miniquad::TextureId>,
     counters: DrawCounters,
     state: GlState,
+    default_pipeline: Option<GlPipeline>,
     start_time: f64,
 
     pub(crate) white_texture: miniquad::TextureId,
@@ -646,6 +651,7 @@ impl QuadGl {
             last_uniforms: Vec::new(),
             images: Vec::new(),
             counters: DrawCounters::default(),
+            default_pipeline: None,
             start_time: miniquad::date::now(),
 
             white_texture,
@@ -717,6 +723,7 @@ impl QuadGl {
     pub fn clear_draw_calls(&mut self) {
         for dc in &mut self.draw_calls[..self.draw_calls_count] {
             dc.material_textures.clear();
+            dc.slot_textures.clear();
         }
         self.draw_calls_count = 0;
         self.batch_index_buffer.clear();
@@ -727,6 +734,8 @@ impl QuadGl {
     pub fn reset(&mut self) {
         self.state.clip = None;
         self.state.texture = None;
+        self.state.pipeline = None;
+        self.default_pipeline = None;
         self.state.model_stack = vec![glam::Mat4::IDENTITY];
 
         self.clear_draw_calls();
@@ -864,9 +873,18 @@ impl QuadGl {
                         .screen_texture
                         .unwrap_or(white_texture),
                 );
+                let extra_slots = pipeline.texture_slots - 1;
+                bindings.images.extend((1..=extra_slots).map(|slot| {
+                    dc.slot_textures
+                        .get(slot)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(white_texture)
+                }));
                 bindings.images.extend(
                     dc.material_textures
                         .iter()
+                        .skip(extra_slots)
                         .map(|t| t.as_ref().map_or(white_texture, |t| t.id)),
                 );
 
@@ -994,6 +1012,11 @@ impl QuadGl {
         ))
     }
 
+    /// Returns the raw viewport override without substituting the screen size.
+    pub const fn get_viewport_raw(&self) -> Option<(i32, i32, i32, i32)> {
+        self.state.viewport
+    }
+
     pub fn push_model_matrix(&mut self, matrix: glam::Mat4) {
         self.state.model_stack.push(self.state.model() * matrix);
     }
@@ -1008,11 +1031,49 @@ impl QuadGl {
         self.state.pipeline = pipeline;
     }
 
+    pub const fn get_pipeline(&self) -> Option<GlPipeline> {
+        self.state.pipeline
+    }
+
+    /// Replaces the built-in triangle pipeline (when no material is active and
+    /// depth testing is disabled) with `pipeline`, or restores it with `None`.
+    pub fn set_default_pipeline(&mut self, pipeline: Option<GlPipeline>) {
+        self.default_pipeline = pipeline;
+    }
+
+    pub const fn default_pipeline(&self) -> Option<GlPipeline> {
+        self.default_pipeline
+    }
+
+    /// Configures `pipeline` to batch up to `slots` (`1..=16`) distinct textures
+    /// per draw call. Slot 0 binds to `Texture`; slots `1..slots` claim the
+    /// pipeline's first `slots - 1` material texture bindings, and each vertex's
+    /// assigned slot index is added to `normal.w`.
+    pub fn set_texture_slots(&mut self, pipeline: GlPipeline, slots: usize) {
+        let pipeline = self.pipelines.get_quad_pipeline_mut(pipeline);
+        pipeline.texture_slots = slots.clamp(1, 16).min(pipeline.texture_names.len() + 1);
+    }
+
     pub fn draw_mode(&mut self, mode: DrawMode) {
         self.state.draw_mode = mode;
     }
 
+    pub const fn get_draw_mode(&self) -> DrawMode {
+        self.state.draw_mode
+    }
+
     pub fn geometry(&mut self, vertices: &[Vertex], indices: &[u16]) {
+        self.geometry_with(vertices, indices, |vertex| *vertex);
+    }
+
+    /// Appends `vertices` and `indices` into the current batch, mapping each
+    /// vertex through `map` during the single copy into the batch buffer.
+    pub fn geometry_with(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u16],
+        map: impl Fn(&Vertex) -> Vertex,
+    ) {
         if vertices.len() >= self.max_vertices || indices.len() >= self.max_indices {
             warn!("geometry() exceeded max drawcall size, clamping");
         }
@@ -1021,9 +1082,19 @@ impl QuadGl {
         let indices = &indices[0..self.max_indices.min(indices.len())];
 
         let pip = self.state.pipeline.unwrap_or(
-            self.pipelines
-                .get(self.state.draw_mode, self.state.depth_test_enable),
+            match (
+                self.default_pipeline,
+                self.state.draw_mode,
+                self.state.depth_test_enable,
+            ) {
+                (Some(pipeline), DrawMode::Triangles, false) => pipeline,
+                _ => self
+                    .pipelines
+                    .get(self.state.draw_mode, self.state.depth_test_enable),
+            },
         );
+        let slots = self.pipelines.get_quad_pipeline_mut(pip).texture_slots;
+        let texture = self.state.texture;
 
         let raw_model = self.state.model();
         let bake = self.state.pipeline.is_none()
@@ -1043,7 +1114,13 @@ impl QuadGl {
         let previous_dc = previous_dc_ix.and_then(|ix| self.draw_calls.get(ix));
 
         if previous_dc.map_or(true, |draw_call| {
-            draw_call.texture != self.state.texture
+            let texture_breaks = if slots > 1 {
+                !draw_call.slot_textures.contains(&texture)
+                    && draw_call.slot_textures.len() >= slots
+            } else {
+                draw_call.texture != texture
+            };
+            texture_breaks
                 || draw_call.clip != self.state.clip
                 || draw_call.viewport != self.state.viewport
                 || draw_call.model != model
@@ -1057,7 +1134,7 @@ impl QuadGl {
         }) {
             if self.draw_calls_count >= self.draw_calls.len() {
                 self.draw_calls.push(DrawCall::new(
-                    self.state.texture,
+                    texture,
                     model,
                     self.state.draw_mode,
                     pip,
@@ -1065,7 +1142,7 @@ impl QuadGl {
                 ));
             }
             let dc = &mut self.draw_calls[self.draw_calls_count];
-            if self.state.pipeline.is_some() {
+            if pip.0 > PipelinesStorage::LINES_DEPTH_PIPELINE.0 {
                 let pipeline = self.pipelines.get_quad_pipeline_mut(pip);
                 dc.uniforms
                     .get_or_insert_with(Vec::new)
@@ -1075,7 +1152,11 @@ impl QuadGl {
                 dc.uniforms = None;
                 dc.material_textures.clear();
             }
-            dc.texture = self.state.texture;
+            dc.texture = texture;
+            dc.slot_textures.clear();
+            if slots > 1 {
+                dc.slot_textures.push(texture);
+            }
             dc.vertices_count = 0;
             dc.indices_count = 0;
             dc.clip = self.state.clip;
@@ -1092,14 +1173,33 @@ impl QuadGl {
         };
         let dc = &mut self.draw_calls[self.draw_calls_count - 1];
 
-        if bake {
-            self.batch_vertex_buffer
-                .extend(vertices.iter().map(|vertex| Vertex {
-                    position: raw_model.transform_point3(vertex.position),
-                    ..*vertex
-                }));
+        let slot = if slots > 1 {
+            match dc.slot_textures.iter().position(|slot| *slot == texture) {
+                Some(slot) => slot,
+                None => {
+                    dc.slot_textures.push(texture);
+                    dc.slot_textures.len() - 1
+                }
+            }
         } else {
-            self.batch_vertex_buffer.extend_from_slice(vertices);
+            0
+        };
+        let start = self.batch_vertex_buffer.len();
+        if bake {
+            self.batch_vertex_buffer.extend(vertices.iter().map(|v| {
+                let v = map(v);
+                Vertex {
+                    position: raw_model.transform_point3(v.position),
+                    ..v
+                }
+            }));
+        } else {
+            self.batch_vertex_buffer.extend(vertices.iter().map(map));
+        }
+        if slot > 0 {
+            for vertex in &mut self.batch_vertex_buffer[start..] {
+                vertex.normal.w += slot as f32;
+            }
         }
         self.batch_index_buffer
             .extend(indices.iter().map(|x| *x + dc.vertices_count as u16));
@@ -1111,6 +1211,9 @@ impl QuadGl {
     pub fn delete_pipeline(&mut self, pipeline: GlPipeline) {
         if self.state.pipeline == Some(pipeline) {
             self.pipeline(None);
+        }
+        if self.default_pipeline == Some(pipeline) {
+            self.default_pipeline = None;
         }
         self.pipelines.delete_pipeline(pipeline);
     }
