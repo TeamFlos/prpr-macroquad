@@ -707,6 +707,7 @@ impl QuadGl {
     }
 
     pub(crate) fn clear(&mut self, ctx: &mut dyn miniquad::RenderingBackend, color: Color) {
+        crate::retained::end_pass_if_active(ctx);
         let clear = PassAction::clear_color(color.r, color.g, color.b, color.a);
 
         if let Some(current_pass) = self.state.render_pass {
@@ -742,6 +743,7 @@ impl QuadGl {
     }
 
     pub fn draw(&mut self, ctx: &mut dyn miniquad::RenderingBackend, projection: glam::Mat4) {
+        crate::retained::end_pass_if_active(ctx);
         let white_texture = self.white_texture;
         let (screen_width, screen_height) = miniquad::window::screen_size();
         let time = (miniquad::date::now() - self.start_time) as f32;
@@ -956,6 +958,23 @@ impl QuadGl {
 
     pub fn take_counters(&mut self) -> DrawCounters {
         std::mem::take(&mut self.counters)
+    }
+
+    pub(crate) fn record_retained_draws(
+        &mut self,
+        began_pass: bool,
+        draw_calls: u32,
+        indices: u32,
+    ) {
+        if began_pass {
+            self.counters.passes += 1;
+        }
+        self.counters.draw_calls += draw_calls;
+        self.counters.indices += indices;
+    }
+
+    pub(crate) const fn has_pending_draw_calls(&self) -> bool {
+        self.draw_calls_count > 0
     }
 
     pub(crate) fn capture(&mut self, capture: bool) {
