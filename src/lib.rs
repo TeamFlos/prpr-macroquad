@@ -846,7 +846,12 @@ impl EventHandler for Stage {
 
             {
                 let _z = telemetry::ZoneGuard::new("Event::draw end_frame");
+                let start = date::now();
                 get_context().end_frame();
+                telemetry::set_last_frame_counters(telemetry::FrameCounters {
+                    draw: get_context().gl.take_counters(),
+                    submit_time: (date::now() - start) as f32,
+                });
             }
             get_context().frame_time = date::now() - get_context().last_frame_time;
             get_context().last_frame_time = date::now();
@@ -960,7 +965,7 @@ pub mod conf {
                 update_on: Some(UpdateTrigger::default()),
                 default_filter_mode: crate::FilterMode::Linear,
                 draw_call_vertex_capacity: 10000,
-                draw_call_index_capacity: 5000,
+                draw_call_index_capacity: 30000,
             }
         }
     }
@@ -973,7 +978,7 @@ impl From<miniquad::conf::Conf> for conf::Conf {
             update_on: None,
             default_filter_mode: crate::FilterMode::Linear,
             draw_call_vertex_capacity: 10000,
-            draw_call_index_capacity: 5000,
+            draw_call_index_capacity: 30000,
         }
     }
 }
