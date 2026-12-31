@@ -27,7 +27,7 @@ opt-level = 3
 all-features = true
 
 [dependencies]
-miniquad = { git = "https://github.com/TeamFlos/prpr-miniquad", rev = "930ca72", features = ["log-impl"] }
+miniquad = { git = "https://github.com/TeamFlos/prpr-miniquad", rev = "3520eaa", features = ["log-impl"] }
 quad-rand = "0.2.3"
 glam = { version = "0.30", features = ["scalar-math"] }
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
